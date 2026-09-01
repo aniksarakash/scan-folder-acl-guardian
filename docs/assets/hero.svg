@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Scan Folder ACL Guardian: per-user scan folders locked to their owner">
+  <title>Scan Folder ACL Guardian</title>
+  <desc>A scanner feeds a common scan folder. Folders that were open to everyone are locked, one by one, to their individual owners.</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="55%" stop-color="#111c34"/>
+      <stop offset="100%" stop-color="#0d1a2f"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="danger" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f87171"/>
+      <stop offset="100%" stop-color="#b91c1c"/>
+    </linearGradient>
+    <linearGradient id="safe" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4ade80"/>
+      <stop offset="100%" stop-color="#15803d"/>
+    </linearGradient>
+    <linearGradient id="folderTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#facc15"/>
+      <stop offset="100%" stop-color="#eab308"/>
+    </linearGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+
+    <symbol id="folder" viewBox="0 0 100 80">
+      <path d="M4 14a6 6 0 0 1 6-6h26l9 10h45a6 6 0 0 1 6 6v46a6 6 0 0 1-6 6H10a6 6 0 0 1-6-6z" fill="url(#folderTop)"/>
+      <path d="M4 26h92v40a6 6 0 0 1-6 6H10a6 6 0 0 1-6-6z" fill="#fde047" opacity="0.55"/>
+    </symbol>
+
+    <symbol id="padlock" viewBox="0 0 40 52">
+      <path d="M11 22v-7a9 9 0 0 1 18 0v7" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round"/>
+      <rect x="4" y="21" width="32" height="27" rx="5" fill="currentColor"/>
+      <circle cx="20" cy="32" r="3.4" fill="#0b1120"/>
+      <rect x="18.4" y="33" width="3.2" height="8" rx="1.6" fill="#0b1120"/>
+    </symbol>
+  </defs>
+
+  <style>
+    .t     { font-family: ui-sans-serif, "Segoe UI", Inter, system-ui, sans-serif; }
+    .title { font-size: 44px; font-weight: 800; letter-spacing: -0.5px; }
+    .sub   { font-size: 17px; fill: #94a3b8; font-weight: 500; }
+    .chip  { font-size: 12.5px; font-weight: 700; letter-spacing: 0.6px; }
+    .lbl   { font-size: 11px; fill: #cbd5e1; font-weight: 600; }
+
+    .scanline { animation: sweep 4.6s cubic-bezier(.5,0,.5,1) infinite; }
+    @keyframes sweep { 0%,8% { transform: translateX(0); opacity: 0; }
+                       14%   { opacity: 1; }
+                       72%   { transform: translateX(392px); opacity: 1; }
+                       82%,100% { transform: translateX(392px); opacity: 0; } }
+
+    .lockA { animation: pop 4.6s ease-out infinite; }
+    .lockB { animation: pop 4.6s ease-out infinite; animation-delay: .5s; }
+    .lockC { animation: pop 4.6s ease-out infinite; animation-delay: 1.0s; }
+    .lockD { animation: pop 4.6s ease-out infinite; animation-delay: 1.5s; }
+    @keyframes pop { 0%,10% { opacity: 0; transform: scale(.4) translateY(-6px); }
+                     22%    { opacity: 1; transform: scale(1.18); }
+                     30%,92%{ opacity: 1; transform: scale(1); }
+                     100%   { opacity: 0; transform: scale(1); } }
+
+    .openA { animation: fade 4.6s ease-out infinite; }
+    .openB { animation: fade 4.6s ease-out infinite; animation-delay: .5s; }
+    .openC { animation: fade 4.6s ease-out infinite; animation-delay: 1.0s; }
+    .openD { animation: fade 4.6s ease-out infinite; animation-delay: 1.5s; }
+    @keyframes fade { 0%,12% { opacity: 1; } 24%,92% { opacity: 0; } 100% { opacity: 1; } }
+
+    .pulse { animation: pulse 2.6s ease-in-out infinite; transform-origin: center; }
+    @keyframes pulse { 0%,100% { opacity: .55; } 50% { opacity: 1; } }
+
+    .dash { stroke-dasharray: 6 8; animation: flow 1.4s linear infinite; }
+    @keyframes flow { to { stroke-dashoffset: -28; } }
+
+    @media (prefers-reduced-motion: reduce) {
+      .scanline, .lockA, .lockB, .lockC, .lockD,
+      .openA, .openB, .openC, .openD, .pulse, .dash { animation: none; }
+      .openA, .openB, .openC, .openD { opacity: 0; }
+      .lockA, .lockB, .lockC, .lockD { opacity: 1; }
+    }
+  </style>
+
+  <rect width="1200" height="320" rx="18" fill="url(#bg)"/>
+  <g opacity="0.18" stroke="#38bdf8" stroke-width="0.6">
+    <path d="M0 80h1200M0 160h1200M0 240h1200"/>
+    <path d="M200 0v320M400 0v320M600 0v320M800 0v320M1000 0v320"/>
+  </g>
+  <circle cx="1085" cy="70" r="150" fill="url(#accent)" opacity="0.10" class="pulse"/>
+
+  <g class="t">
+    <text x="64" y="112" class="title" fill="url(#accent)">Scan Folder ACL Guardian</text>
+    <text x="66" y="146" class="sub">Every scan folder private to its owner. Automatically. Forever.</text>
+
+    <g transform="translate(66,170)">
+      <rect width="196" height="26" rx="13" fill="#7f1d1d" opacity="0.55" stroke="#f87171" stroke-width="1"/>
+      <text x="14" y="17.5" class="chip" fill="#fecaca">BEFORE: 3,000 EXPOSED</text>
+      <rect x="212" width="186" height="26" rx="13" fill="#14532d" opacity="0.55" stroke="#4ade80" stroke-width="1"/>
+      <text x="226" y="17.5" class="chip" fill="#bbf7d0">AFTER: 0 EXPOSED</text>
+    </g>
+
+    <text x="66" y="242" class="lbl" fill="#64748b">Windows PowerShell 5.1 and PowerShell 7</text>
+    <text x="66" y="260" class="lbl" fill="#64748b">FileSystemWatcher: a new folder is private in about 3 seconds</text>
+    <text x="66" y="278" class="lbl" fill="#64748b">3,000 folders re-verified in about 11 seconds</text>
+  </g>
+
+  <g transform="translate(690,96)">
+    <g opacity="0.9">
+      <rect x="-24" y="-46" width="176" height="34" rx="8" fill="#1e293b" stroke="#334155"/>
+      <text x="-10" y="-24" class="t lbl" fill="#94a3b8">MFP scan into D:\Scans</text>
+    </g>
+
+    <path d="M-8 6 H 424" stroke="#334155" stroke-width="2" fill="none"/>
+    <path d="M-8 6 H 424" stroke="url(#accent)" stroke-width="2" fill="none" class="dash" opacity="0.9"/>
+
+    <g class="scanline">
+      <rect x="-10" y="-14" width="4" height="150" rx="2" fill="#38bdf8" filter="url(#glow)" opacity="0.95"/>
+    </g>
+
+    <g transform="translate(0,26)">
+      <use href="#folder" x="0" y="0" width="86" height="69"/>
+      <g transform="translate(48,30)" class="openA">
+        <rect x="-4" y="-2" width="46" height="20" rx="10" fill="url(#danger)"/>
+        <text x="4" y="12.5" class="t" font-size="11" font-weight="700" fill="#fff">OPEN</text>
+      </g>
+      <g transform="translate(52,26) scale(0.62)" color="#22c55e" class="lockA" filter="url(#soft)">
+        <use href="#padlock" width="40" height="52"/>
+      </g>
+      <text x="0" y="86" class="t lbl">a.smith</text>
+    </g>
+
+    <g transform="translate(112,26)">
+      <use href="#folder" x="0" y="0" width="86" height="69"/>
+      <g transform="translate(48,30)" class="openB">
+        <rect x="-4" y="-2" width="46" height="20" rx="10" fill="url(#danger)"/>
+        <text x="4" y="12.5" class="t" font-size="11" font-weight="700" fill="#fff">OPEN</text>
+      </g>
+      <g transform="translate(52,26) scale(0.62)" color="#22c55e" class="lockB" filter="url(#soft)">
+        <use href="#padlock" width="40" height="52"/>
+      </g>
+      <text x="0" y="86" class="t lbl">j.doe</text>
+    </g>
+
+    <g transform="translate(224,26)">
+      <use href="#folder" x="0" y="0" width="86" height="69"/>
+      <g transform="translate(48,30)" class="openC">
+        <rect x="-4" y="-2" width="46" height="20" rx="10" fill="url(#danger)"/>
+        <text x="4" y="12.5" class="t" font-size="11" font-weight="700" fill="#fff">OPEN</text>
+      </g>
+      <g transform="translate(52,26) scale(0.62)" color="#22c55e" class="lockC" filter="url(#soft)">
+        <use href="#padlock" width="40" height="52"/>
+      </g>
+      <text x="0" y="86" class="t lbl">r.patel</text>
+    </g>
+
+    <g transform="translate(336,26)">
+      <use href="#folder" x="0" y="0" width="86" height="69"/>
+      <g transform="translate(48,30)" class="openD">
+        <rect x="-4" y="-2" width="46" height="20" rx="10" fill="url(#danger)"/>
+        <text x="4" y="12.5" class="t" font-size="11" font-weight="700" fill="#fff">OPEN</text>
+      </g>
+      <g transform="translate(52,26) scale(0.62)" color="#22c55e" class="lockD" filter="url(#soft)">
+        <use href="#padlock" width="40" height="52"/>
+      </g>
+      <text x="0" y="86" class="t lbl">m.khan</text>
+    </g>
+
+    <g transform="translate(0,146)">
+      <rect width="422" height="30" rx="8" fill="#0f172a" stroke="#1e293b"/>
+      <circle cx="18" cy="15" r="5" fill="url(#safe)" class="pulse"/>
+      <text x="34" y="19.5" class="t" font-size="11.5" fill="#94a3b8">SYSTEM + Administrators + service account | owner: Modify | everyone else: denied</text>
+    </g>
+  </g>
+</svg>

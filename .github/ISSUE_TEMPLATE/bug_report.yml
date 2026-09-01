@@ -1,0 +1,50 @@
+name: Bug report
+description: Something behaved differently from the documented behaviour.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste a real log.** The guardian's log lines contain account
+        names and share paths by design. Redact them before posting.
+  - type: input
+    id: version
+    attributes:
+      label: Guardian version
+      placeholder: "1.0.0 (see CHANGELOG.md)"
+    validations: { required: true }
+  - type: dropdown
+    id: edition
+    attributes:
+      label: PowerShell edition
+      options:
+        - Windows PowerShell 5.1
+        - PowerShell 7.x
+        - Both
+    validations: { required: true }
+  - type: input
+    id: os
+    attributes:
+      label: Windows version
+      placeholder: "Windows Server 2019 Standard, 10.0.17763"
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Include the exit code and the `-JsonSummaryPath` output if you have one.
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Ideally a `-DryRun` run against a scratch folder.
+      placeholder: |
+        1. New-Item -ItemType Directory C:\scratch\root\a.smith
+        2. .\src\ScanFolderAclGuardian.ps1 -RootPath C:\scratch\root -SweepOnly -DryRun
+        3. ...

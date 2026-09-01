@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-16"?>
+<!--
+  Scheduled task definition for Scan Folder ACL Guardian.
+
+  Provided for environments that deploy tasks as XML (Group Policy, MDT,
+  Ansible win_scheduled_task) instead of running Install-ScanFolderGuardian.ps1.
+
+  Before importing, replace every REPLACE-ME token below:
+
+    REPLACE-ME-RUN-AS-ACCOUNT   DOMAIN\svc_account, or "S-1-5-18" for SYSTEM
+    REPLACE-ME-ROOT-PATH        the common scan folder, e.g. D:\Scans
+    REPLACE-ME-DOMAIN           NetBIOS domain, e.g. CONTOSO
+    REPLACE-ME-SERVICE-ACCOUNT  the scan platform's service account
+    REPLACE-ME-BROWSE-GROUP     group granted list-only rights on the root
+    REPLACE-ME-INSTALL-PATH     where the .ps1 and Logs\ live
+
+  Import with:
+    schtasks /Create /TN "ScanFolderAclGuardian" /XML .\ScanFolderAclGuardian.xml /RU "DOMAIN\svc" /RP *
+
+  Notes on the settings chosen here:
+    * ExecutionTimeLimit PT0S  - never time it out. This is a resident watcher.
+    * RestartOnFailure         - the scheduler is the supervisor, so a crash
+                                 self-heals within a minute.
+    * IgnoreNew                - two watchers on one folder would fight.
+    * BootTrigger              - protection resumes after a reboot with no
+                                 human involvement.
+    * LogonType Password       - required for "run whether logged on or not";
+                                 the account also needs the "Log on as a batch
+                                 job" right. Use S-1-5-18 / ServiceAccount to
+                                 avoid storing a password at all.
+-->
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>Anik Sarker Akash</Author>
+    <URI>\ScanFolderAclGuardian</URI>
+    <Description>Keeps each per-user scan subfolder private to its owner. Real-time NTFS enforcement plus a fallback sweep. https://github.com/aniksarakash/scan-folder-acl-guardian</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT1M</Delay>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>REPLACE-ME-RUN-AS-ACCOUNT</UserId>
+      <LogonType>Password</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <DisallowStartOnRemoteAppSession>false</DisallowStartOnRemoteAppSession>
+    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>powershell.exe</Command>
+      <Arguments>-NoProfile -ExecutionPolicy Bypass -NonInteractive -File "REPLACE-ME-INSTALL-PATH\ScanFolderAclGuardian.ps1" -RootPath "REPLACE-ME-ROOT-PATH" -Domain "REPLACE-ME-DOMAIN" -ServiceAccount "REPLACE-ME-SERVICE-ACCOUNT" -BrowseGroup "REPLACE-ME-BROWSE-GROUP" -LogFile "REPLACE-ME-INSTALL-PATH\Logs\ScanFolderACL.log" -JsonSummaryPath "REPLACE-ME-INSTALL-PATH\Logs\last-sweep.json"</Arguments>
+    </Exec>
+  </Actions>
+</Task>

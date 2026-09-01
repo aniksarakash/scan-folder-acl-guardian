@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest a capability the guardian should have.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This tool is deliberately single-purpose: it keeps per-user scan
+        folders private and does nothing else. Proposals that widen it into a
+        general permissions framework are likely to be declined — see the
+        "Scope" section of CONTRIBUTING.md.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What goes wrong today, on a real deployment?
+    validations: { required: true }
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+    validations: { required: true }
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead

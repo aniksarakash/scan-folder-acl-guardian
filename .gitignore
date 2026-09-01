@@ -1,0 +1,28 @@
+# ---------------------------------------------------------------------------
+# Operational output. Logs from this tool contain real account names by design;
+# they must never reach a public repository.
+# ---------------------------------------------------------------------------
+Logs/
+*.log
+*.json.tmp
+
+# Screenshots and pasted terminal transcripts from the original incident
+*.png
+*.jpg
+*.jpeg
+*.txt
+!examples/*.txt
+!docs/**/*.txt
+
+# Local tooling
+_tools/
+*.nupkg
+
+# Editor / OS noise
+.vs/
+.vscode/
+*.suo
+*.user
+Thumbs.db
+desktop.ini
+.DS_Store

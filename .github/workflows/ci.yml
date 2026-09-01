@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: PSScriptAnalyzer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -MinimumVersion 1.24.0 -Scope CurrentUser -Force
+
+      - name: Analyze
+        shell: pwsh
+        run: |
+          $issues = Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
+          if ($issues) {
+              $issues | Format-Table RuleName, Severity, ScriptName, Line, Message -AutoSize -Wrap
+              throw "$($issues.Count) PSScriptAnalyzer issue(s)."
+          }
+          'PSScriptAnalyzer: clean'
+
+  test:
+    name: Pester (${{ matrix.edition }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The guardian is deployed on servers that still ship Windows
+          # PowerShell 5.1 only, and on newer ones running PowerShell 7. The two
+          # editions differ in a way that matters here: DirectoryInfo.SetAccessControl
+          # exists on .NET Framework and was removed on .NET Core. Both are tested
+          # on every push so the edition probe can never silently rot.
+          - edition: Windows PowerShell 5.1
+            shell: powershell
+          - edition: PowerShell 7
+            shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Pester 5
+        shell: ${{ matrix.shell }}
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+
+      - name: Run tests
+        shell: ${{ matrix.shell }}
+        run: |
+          Import-Module Pester -MinimumVersion 5.5.0
+          $config = New-PesterConfiguration
+          $config.Run.Path             = './tests'
+          $config.Run.Exit             = $true
+          $config.Filter.ExcludeTag    = 'Benchmark'
+          $config.Output.Verbosity     = 'Detailed'
+          $config.TestResult.Enabled   = $true
+          $config.TestResult.OutputPath = "testresults-$env:PESTER_EDITION.xml"
+          Invoke-Pester -Configuration $config
+        env:
+          PESTER_EDITION: ${{ matrix.shell }}
+
+      - name: Publish test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pester-${{ matrix.shell }}
+          path: testresults-*.xml
+          if-no-files-found: ignore
+
+  secrets:
+    name: No secrets in tree
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan for credentials and real identifiers
+        shell: bash
+        run: bash ./tools/check-sanitised.sh
