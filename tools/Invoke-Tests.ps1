@@ -58,7 +58,7 @@ $testPath = Join-Path $repoRoot 'tests'
 [Net.ServicePointManager]::SecurityProtocol =
     [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-Import-Module Pester -MinimumVersion 5.5.0 -ErrorAction Stop
+Import-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -ErrorAction Stop
 $pesterVersion = (Get-Module Pester).Version
 Write-Output "Pester $pesterVersion on $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
 

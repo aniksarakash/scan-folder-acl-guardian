@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 452" width="1000" height="452" role="img" aria-label="Terminal showing a read-only dry-run audit: the guardian reports what it would change and writes nothing">
+  <title>Read-only audit (-SweepOnly -DryRun)</title>
+  <desc>A reconstructed terminal session. The guardian is run with -SweepOnly -DryRun against D:\Scans. It reports the root ACL it would reset, the folders it would lock to their owners, a folder whose name does not resolve to an account, one that additionally grants a broad group, and a summary line. Nothing is written and the exit code is 1, meaning changes are pending.</desc>
+
+  <defs>
+    <linearGradient id="term-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#0d1a2f"/>
+    </linearGradient>
+    <linearGradient id="term-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .ui   { font-family: ui-sans-serif, "Segoe UI", Inter, system-ui, sans-serif; }
+    .mono { font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
+            font-size: 13px; }
+    .dim   { fill: #64748b; }
+    .txt   { fill: #cbd5e1; }
+    .cmd   { fill: #e2e8f0; }
+    .flag  { fill: #38bdf8; }
+    .str   { fill: #fbbf24; }
+    .ok    { fill: #4ade80; }
+    .warn  { fill: #fb923c; }
+    .dry   { fill: #c084fc; }
+    .bad   { fill: #f87171; }
+    .tag   { font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
+  </style>
+
+  <rect x="0" y="0" width="1000" height="452" rx="14" fill="url(#term-bg)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- title bar -->
+  <path d="M0 14a14 14 0 0 1 14-14h972a14 14 0 0 1 14 14v26H0z" fill="#111c34"/>
+  <line x1="0" y1="40" x2="1000" y2="40" stroke="#1e293b" stroke-width="1.5"/>
+  <circle cx="24" cy="20" r="5.5" fill="#f87171"/>
+  <circle cx="43" cy="20" r="5.5" fill="#fbbf24"/>
+  <circle cx="62" cy="20" r="5.5" fill="#4ade80"/>
+  <text class="ui" x="500" y="25" text-anchor="middle" font-size="12.5" font-weight="600" fill="#94a3b8">Administrator: Windows PowerShell - FILE-SRV01</text>
+  <rect x="882" y="12" width="96" height="17" rx="8.5" fill="#0b1120" stroke="#334155"/>
+  <text class="ui tag" x="930" y="24.5" text-anchor="middle" fill="#c084fc">READ-ONLY</text>
+
+  <!-- command -->
+  <text class="mono" x="26" y="72">
+    <tspan class="ok">PS D:\&gt;</tspan><tspan class="cmd" dx="8">.\src\ScanFolderAclGuardian.ps1</tspan><tspan class="flag" dx="8">-RootPath</tspan><tspan class="str" dx="6">'D:\Scans'</tspan><tspan class="flag" dx="8">-Domain</tspan><tspan class="str" dx="6">'CONTOSO'</tspan><tspan class="dim" dx="8">`</tspan>
+  </text>
+  <text class="mono" x="26" y="93">
+    <tspan class="dim">&gt;&gt;</tspan><tspan class="flag" dx="14">-ServiceAccount</tspan><tspan class="str" dx="6">'svc_scan_acl'</tspan><tspan class="flag" dx="8">-BrowseGroup</tspan><tspan class="str" dx="6">'CONTOSO\Domain Users'</tspan><tspan class="dim" dx="8">`</tspan>
+  </text>
+  <text class="mono" x="26" y="114">
+    <tspan class="dim">&gt;&gt;</tspan><tspan class="flag" dx="14">-SweepOnly</tspan><tspan class="flag" dx="8">-DryRun</tspan>
+  </text>
+
+  <!-- output -->
+  <text class="mono" x="26" y="150">
+    <tspan class="dim">[09:12:03]</tspan><tspan class="txt" dx="8">=== Scan Folder ACL Guardian starting: mode=DRY-RUN root='D:\Scans' domain='CONTOSO' ===</tspan>
+  </text>
+  <text class="mono" x="26" y="171">
+    <tspan class="dim">[09:12:03]</tspan><tspan class="dry" dx="8">DRY-RUN:</tspan><tspan class="txt" dx="6">would reset root ACL on 'D:\Scans' to NT AUTHORITY\SYSTEM, BUILTIN\Administrators,</tspan>
+  </text>
+  <text class="mono" x="26" y="189">
+    <tspan class="txt" dx="102">CONTOSO\svc_scan_acl + CONTOSO\Domain Users (list-only).</tspan>
+  </text>
+
+  <text class="mono" x="26" y="216">
+    <tspan class="dim">[09:12:04]</tspan><tspan class="dry" dx="8">DRY-RUN:</tspan><tspan class="txt" dx="6">would lock 'D:\Scans\a.smith' to CONTOSO\a.smith (Modify).</tspan>
+  </text>
+  <text class="mono" x="26" y="237">
+    <tspan class="dim">[09:12:04]</tspan><tspan class="dry" dx="8">DRY-RUN:</tspan><tspan class="txt" dx="6">would lock 'D:\Scans\j.doe' to CONTOSO\j.doe (Modify).</tspan>
+  </text>
+  <text class="mono" x="26" y="258">
+    <tspan class="dim">[09:12:05]</tspan><tspan class="dry" dx="8">DRY-RUN:</tspan><tspan class="txt" dx="6">would lock 'D:\Scans\r.patel' to CONTOSO\r.patel (Modify).</tspan>
+  </text>
+  <text class="mono" x="26" y="279">
+    <tspan class="dim">[09:12:05]</tspan><tspan class="dim" dx="8">... 3,009 more</tspan>
+  </text>
+
+  <text class="mono" x="26" y="306">
+    <tspan class="dim">[09:12:12]</tspan><tspan class="dry" dx="8">DRY-RUN:</tspan><tspan class="txt" dx="6">would lock 'D:\Scans\old-transfers' to administrators only: name does</tspan>
+  </text>
+  <text class="mono" x="26" y="324">
+    <tspan class="txt" dx="102">not resolve to an account, yet its ACL grants a broad group.</tspan>
+  </text>
+
+  <text class="mono" x="26" y="351">
+    <tspan class="dim">[09:12:14]</tspan><tspan class="txt" dx="8">startup sweep: 3014 folder(s) in 11.42s -</tspan><tspan class="ok" dx="6">3012 fixed,</tspan><tspan class="txt" dx="6">0 already correct,</tspan>
+  </text>
+  <text class="mono" x="26" y="369">
+    <tspan class="txt" dx="102">1 skipped (not an account),</tspan><tspan class="warn" dx="6">1 warned,</tspan><tspan class="txt" dx="6">0 error(s).</tspan>
+  </text>
+  <text class="mono" x="26" y="390">
+    <tspan class="dim">[09:12:14]</tspan><tspan class="txt" dx="8">=== DRY-RUN run complete ===</tspan>
+  </text>
+
+  <!-- footer -->
+  <line x1="26" y1="406" x2="974" y2="406" stroke="#1e293b" stroke-width="1.5"/>
+  <text class="mono" x="26" y="429">
+    <tspan class="ok">PS D:\&gt;</tspan><tspan class="cmd" dx="8">$LASTEXITCODE</tspan>
+  </text>
+  <text class="mono" x="196" y="429">
+    <tspan class="str">1</tspan><tspan class="dim" dx="12">changes are pending - nothing has been written</tspan>
+  </text>
+  <rect x="0" y="446" width="1000" height="6" fill="url(#term-accent)" opacity="0.9"/>
+</svg>

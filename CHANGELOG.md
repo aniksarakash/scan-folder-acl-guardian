@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- CI never ran. Every job used `shell: ${{ matrix.shell }}` to pick the
+  PowerShell edition, and a step's `shell` key is resolved outside the matrix
+  context, so GitHub rejected the workflow at parse time with "Unrecognized
+  named-value: 'matrix'" and scheduled nothing. Each matrix leg now invokes
+  `powershell.exe` or `pwsh.exe` itself.
+- The root-unreadable regression test staged its access-denied with a real ACL,
+  which cannot hold for an elevated caller: the root is always written to grant
+  `BUILTIN\Administrators` Full Control, so on a CI runner the enumeration
+  succeeded and the test passed without entering the branch it exists to
+  protect. The denial is now forced at the `Get-ChildItem` call.
+- Pester was installed with `-MinimumVersion 5.5.0` alone, which resolves to the
+  newest release on the gallery (6.x) rather than the 5.x line this suite
+  targets. Pinned.
+- The sample sweep log used log messages the tool does not emit, and showed a
+  `SKIP:` line for a case the guardian deliberately keeps silent. Rewritten
+  against the real message strings.
+
+### Added
+
+- `tools/Invoke-Tests.ps1`, so CI and a contributor run byte-for-byte the same
+  Pester invocation.
+- A README, with the enforcement model, the per-folder decision path and the
+  rollout order drawn out, plus reconstructed diagrams of the audit output and
+  of one folder's ACL before and after.
+
 ## [1.0.0] - 2026-09-01
 
 First public release. This is the hardened, sanitised form of a script that has
@@ -40,7 +69,7 @@ in the README.
 Relative to the original in-house script this was extracted from:
 
 - A sweep that could not enumerate the managed root used to report
-  `0 folder(s), 0 error(s)` and `compliant: true` — a green dashboard over a
+  `0 folder(s), 0 error(s)` and `compliant: true` - a green dashboard over a
   tree where not one folder was being enforced. It now reports an error, sets
   `rootFailed`, exits non-zero and is covered by a regression test.
 - The JSON summary was not written when the root ACL write failed, leaving a

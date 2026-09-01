@@ -6,8 +6,8 @@ it has to be right on a share that ~3,000 people write into every day.
 
 ## Scope
 
-The guardian does one thing — keeps per-user scan folders private to their
-owner — and it is meant to stay that way. Changes that make it a general
+The guardian does one thing - keeps per-user scan folders private to their
+owner - and it is meant to stay that way. Changes that make it a general
 permissions framework, a reporting product, or a scheduler will most likely be
 declined. Changes that make the one job more reliable, more observable, or
 harder to misconfigure are very welcome.
@@ -34,21 +34,30 @@ read them back.
 ## Local development
 
 ```powershell
-# Tests (excluding the 3,000-folder scale benchmark)
-$config = New-PesterConfiguration
-$config.Run.Path          = './tests'
-$config.Filter.ExcludeTag = 'Benchmark'
-$config.Output.Verbosity  = 'Detailed'
-Invoke-Pester -Configuration $config
+# The suite, exactly as CI runs it (the 3,000-folder benchmark is excluded)
+.\tools\Invoke-Tests.ps1
 
-# The benchmark on its own (takes ~30s, creates and deletes 3,000 folders)
-$config.Filter.ExcludeTag = @()
-$config.Filter.Tag        = 'Benchmark'
-Invoke-Pester -Configuration $config
+# The benchmark on its own (~30s; creates and deletes 3,000 folders)
+.\tools\Invoke-Tests.ps1 -BenchmarkOnly
 
 # Static analysis
-Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
+Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1
 ```
+
+Run the suite under **both** editions before opening a pull request. CI does,
+and the two do not always agree - `DirectoryInfo.SetAccessControl` exists on
+.NET Framework and not on .NET Core, which is the reason the edition probe in
+`Set-DirectoryAcl` exists at all.
+
+```powershell
+powershell -NoProfile -File .\tools\Invoke-Tests.ps1   # Windows PowerShell 5.1
+pwsh       -NoProfile -File .\tools\Invoke-Tests.ps1   # PowerShell 7
+```
+
+The suite has to pass whether or not the session is elevated. A test that
+stages an access-denied with a real ACL will quietly stop testing anything the
+moment it runs as an administrator, because the root always grants
+`BUILTIN\Administrators` Full Control.
 
 ```bash
 # Secrets / sanitisation gate

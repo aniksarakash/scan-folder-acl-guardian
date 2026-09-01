@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 430" width="1000" height="430" role="img" aria-label="The permissions on one user's scan folder, before and after enforcement">
+  <title>One folder's ACL, before and after</title>
+  <desc>Two permission panes for D:\Scans\a.smith. Before: inheritance is on and the folder carries an inherited Everyone Full control entry, so all 3,000 domain accounts can read it. After: inheritance is disabled and the folder grants Full control to SYSTEM, Administrators and the scan service account, Modify to CONTOSO\a.smith, and nothing to anybody else.</desc>
+
+  <defs>
+    <linearGradient id="ba-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#0d1a2f"/>
+    </linearGradient>
+    <linearGradient id="ba-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <marker id="ba-arrow" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M1 1 L10 6 L1 11 z" fill="#818cf8"/>
+    </marker>
+  </defs>
+
+  <style>
+    .ui    { font-family: ui-sans-serif, "Segoe UI", Inter, system-ui, sans-serif; }
+    .mono  { font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace; }
+    .head  { font-size: 13px; font-weight: 700; letter-spacing: 0.4px; }
+    .path  { font-size: 12.5px; fill: #94a3b8; }
+    .row   { font-size: 12.5px; fill: #e2e8f0; }
+    .right { font-size: 12.5px; fill: #cbd5e1; }
+    .note  { font-size: 11.5px; fill: #94a3b8; }
+    .badge { font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
+  </style>
+
+  <rect x="0" y="0" width="1000" height="430" rx="14" fill="url(#ba-bg)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- ============================ BEFORE ============================ -->
+  <g transform="translate(28,28)">
+    <rect x="0" y="0" width="430" height="336" rx="11" fill="#111c34" stroke="#7f1d1d" stroke-width="1.5"/>
+    <rect x="0" y="0" width="430" height="42" rx="11" fill="#1a1020"/>
+    <rect x="0" y="30" width="430" height="12" fill="#1a1020"/>
+    <line x1="0" y1="42" x2="430" y2="42" stroke="#7f1d1d" stroke-width="1.5"/>
+    <text class="ui head" x="18" y="26" fill="#fca5a5">BEFORE</text>
+    <rect x="300" y="12" width="114" height="19" rx="9.5" fill="#450a0a" stroke="#b91c1c"/>
+    <text class="ui badge" x="357" y="25.5" text-anchor="middle" fill="#fca5a5">3,000 READERS</text>
+
+    <text class="mono path" x="18" y="66">D:\Scans\a.smith</text>
+    <line x1="18" y1="78" x2="412" y2="78" stroke="#334155"/>
+
+    <text class="ui note" x="18" y="98" fill="#fca5a5">Inheritance: ON - every entry comes from the root</text>
+
+    <g transform="translate(18,112)">
+      <rect x="0" y="0" width="394" height="34" rx="7" fill="#450a0a" stroke="#b91c1c" stroke-width="1.5"/>
+      <text class="ui row" x="14" y="22" fill="#fecaca">Everyone</text>
+      <text class="ui right" x="380" y="22" text-anchor="end" fill="#fecaca">Full control  (inherited)</text>
+    </g>
+    <g transform="translate(18,152)">
+      <rect x="0" y="0" width="394" height="30" rx="7" fill="#0f1a2e" stroke="#1e293b"/>
+      <text class="ui row" x="14" y="20">NT AUTHORITY\SYSTEM</text>
+      <text class="ui right" x="380" y="20" text-anchor="end">Full control  (inherited)</text>
+    </g>
+    <g transform="translate(18,188)">
+      <rect x="0" y="0" width="394" height="30" rx="7" fill="#0f1a2e" stroke="#1e293b"/>
+      <text class="ui row" x="14" y="20">BUILTIN\Administrators</text>
+      <text class="ui right" x="380" y="20" text-anchor="end">Full control  (inherited)</text>
+    </g>
+
+    <line x1="18" y1="238" x2="412" y2="238" stroke="#334155" stroke-dasharray="3 4"/>
+    <text class="ui note" x="18" y="262" fill="#fca5a5">a.smith's payslips, ID scans and contracts are</text>
+    <text class="ui note" x="18" y="280" fill="#fca5a5">readable by every other account in the domain.</text>
+    <text class="ui note" x="18" y="308">Nothing was misconfigured by accident. The folder is</text>
+    <text class="ui note" x="18" y="324">doing exactly what the root ACL told it to do.</text>
+  </g>
+
+  <!-- ============================ ARROW ============================ -->
+  <g transform="translate(468,150)">
+    <line x1="0" y1="46" x2="46" y2="46" stroke="#818cf8" stroke-width="2.5" marker-end="url(#ba-arrow)"/>
+    <text class="ui badge" x="30" y="30" text-anchor="middle" fill="#a5b4fc">GUARDIAN</text>
+    <text class="ui note" x="30" y="72" text-anchor="middle" font-size="10.5">~3 s</text>
+  </g>
+
+  <!-- ============================ AFTER ============================= -->
+  <g transform="translate(542,28)">
+    <rect x="0" y="0" width="430" height="336" rx="11" fill="#111c34" stroke="#166534" stroke-width="1.5"/>
+    <rect x="0" y="0" width="430" height="42" rx="11" fill="#0c1a16"/>
+    <rect x="0" y="30" width="430" height="12" fill="#0c1a16"/>
+    <line x1="0" y1="42" x2="430" y2="42" stroke="#166534" stroke-width="1.5"/>
+    <text class="ui head" x="18" y="26" fill="#86efac">AFTER</text>
+    <rect x="312" y="12" width="102" height="19" rx="9.5" fill="#052e16" stroke="#15803d"/>
+    <text class="ui badge" x="363" y="25.5" text-anchor="middle" fill="#86efac">1 READER</text>
+
+    <text class="mono path" x="18" y="66">D:\Scans\a.smith</text>
+    <line x1="18" y1="78" x2="412" y2="78" stroke="#334155"/>
+
+    <text class="ui note" x="18" y="98" fill="#86efac">Inheritance: OFF - no inherited entry survives</text>
+
+    <g transform="translate(18,112)">
+      <rect x="0" y="0" width="394" height="30" rx="7" fill="#052e16" stroke="#15803d" stroke-width="1.5"/>
+      <text class="ui row" x="14" y="20" fill="#bbf7d0">CONTOSO\a.smith</text>
+      <text class="ui right" x="380" y="20" text-anchor="end" fill="#bbf7d0">Modify</text>
+    </g>
+    <g transform="translate(18,148)">
+      <rect x="0" y="0" width="394" height="28" rx="7" fill="#0f1a2e" stroke="#1e293b"/>
+      <text class="ui row" x="14" y="19">NT AUTHORITY\SYSTEM</text>
+      <text class="ui right" x="380" y="19" text-anchor="end">Full control</text>
+    </g>
+    <g transform="translate(18,182)">
+      <rect x="0" y="0" width="394" height="28" rx="7" fill="#0f1a2e" stroke="#1e293b"/>
+      <text class="ui row" x="14" y="19">BUILTIN\Administrators</text>
+      <text class="ui right" x="380" y="19" text-anchor="end">Full control</text>
+    </g>
+    <g transform="translate(18,216)">
+      <rect x="0" y="0" width="394" height="28" rx="7" fill="#0f1a2e" stroke="#1e293b"/>
+      <text class="ui row" x="14" y="19">CONTOSO\svc_scan_acl</text>
+      <text class="ui right" x="380" y="19" text-anchor="end">Full control</text>
+    </g>
+
+    <line x1="18" y1="238" x2="412" y2="238" stroke="#334155" stroke-dasharray="3 4"/>
+    <text class="ui note" x="18" y="262" fill="#86efac">Everyone is gone, and cannot come back: the guardian</text>
+    <text class="ui note" x="18" y="280" fill="#86efac">re-checks and takes it straight off again.</text>
+    <text class="ui note" x="18" y="308">Administrators and the service account keep Full control</text>
+    <text class="ui note" x="18" y="324">on purpose - backup and scan delivery both need it.</text>
+  </g>
+
+  <!-- footer -->
+  <text class="ui note" x="28" y="392" font-size="11.5">Reconstructed for documentation. The domain, host, share path and every account name are placeholders.</text>
+  <rect x="0" y="424" width="1000" height="6" fill="url(#ba-accent)" opacity="0.9"/>
+</svg>

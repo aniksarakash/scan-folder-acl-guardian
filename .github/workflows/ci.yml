@@ -55,13 +55,17 @@ jobs:
       # The edition is chosen by invoking its interpreter, not by 'shell:'.
       # A step's shell key is resolved before the matrix context exists, so
       # 'shell: ${{ matrix.exe }}' is rejected at workflow-parse time.
+      #
+      # Pester is pinned to the 5.x line: -MinimumVersion alone resolves to the newest
+      # Pester on the gallery, which is 6.x, and the suite documents and targets
+      # the Pester 5 configuration API.
       - name: Install Pester 5
         shell: cmd
         run: >
           ${{ matrix.exe }} -NoProfile -ExecutionPolicy Bypass -Command
           "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted;
-          Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck"
+          Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -Force -SkipPublisherCheck"
 
       - name: Run tests
         shell: cmd

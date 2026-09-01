@@ -5,7 +5,7 @@
     These are integration tests, not mocks. They create real directories under
     the temp folder and apply real NTFS ACLs using principals that resolve on
     every Windows machine (SYSTEM, BUILTIN\Administrators, the current user), so
-    they run on a CI runner with no domain and no elevation.
+    they run on a CI runner with no domain, elevated or not.
 
     Mocking the ACL APIs would test that the code calls them, not
     that the resulting ACL is correct. Given the whole point of this tool is
@@ -432,13 +432,27 @@ Describe 'Invoke-Sweep' {
         # this reported "0 folder(s), 0 error(s)" and compliant:true while every
         # folder underneath went unmanaged - a monitoring dashboard that stays
         # green is worse than no dashboard at all.
+        #
+        # The access-denied is forced with a mock rather than staged with a real
+        # ACL, because a real one cannot be made to hold for every caller: the
+        # root is always written to grant BUILTIN\Administrators Full Control,
+        # so an elevated session - a CI runner, or an admin running the suite
+        # the way the tool itself is meant to be run - can still enumerate it.
+        # The test would then pass without ever entering the branch it exists to
+        # protect, which is the same class of lie the branch was written to stop.
+        # Get-ChildItem is not an ACL API; mocking it forces the catch and
+        # nothing else.
         New-Item -ItemType Directory -Path (Join-Path $script:root $script:MyLeaf) -Force | Out-Null
-        # Re-scope with no browse ACE, so the running user genuinely cannot
-        # list the root once Set-RootAcl has stripped inheritance.
-        Set-GuardianContext -Root $script:root -DomainName $script:Me.Split([char]92)[0] `
-            -LogPath $script:logFile -JsonPath $script:jsonFile
+        # -not $Recurse keeps this off the harness's own cleanup pass, which
+        # enumerates the same root recursively after the test and would
+        # otherwise take the throw as well.
+        Mock Get-ChildItem { throw (New-Object System.UnauthorizedAccessException(
+                    "Access to the path '$($script:root)' is denied.")) } `
+            -ParameterFilter { $LiteralPath -eq $script:root -and -not $Recurse }
 
         $s = Invoke-Sweep -Reason 'startup'
+
+        Should -Invoke Get-ChildItem -Times 1 -Exactly -ParameterFilter { $LiteralPath -eq $script:root -and -not $Recurse }
 
         $s.RootFailed | Should -BeTrue
         $s.Counts['error'] | Should -BeGreaterOrEqual 1
