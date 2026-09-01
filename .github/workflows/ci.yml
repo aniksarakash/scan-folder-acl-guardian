@@ -46,38 +46,34 @@ jobs:
           # exists on .NET Framework and was removed on .NET Core. Both are tested
           # on every push so the edition probe can never silently rot.
           - edition: Windows PowerShell 5.1
-            shell: powershell
+            exe: powershell
           - edition: PowerShell 7
-            shell: pwsh
+            exe: pwsh
     steps:
       - uses: actions/checkout@v4
 
+      # The edition is chosen by invoking its interpreter, not by 'shell:'.
+      # A step's shell key is resolved before the matrix context exists, so
+      # 'shell: ${{ matrix.exe }}' is rejected at workflow-parse time.
       - name: Install Pester 5
-        shell: ${{ matrix.shell }}
-        run: |
-          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-          Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+        shell: cmd
+        run: >
+          ${{ matrix.exe }} -NoProfile -ExecutionPolicy Bypass -Command
+          "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted;
+          Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck"
 
       - name: Run tests
-        shell: ${{ matrix.shell }}
-        run: |
-          Import-Module Pester -MinimumVersion 5.5.0
-          $config = New-PesterConfiguration
-          $config.Run.Path             = './tests'
-          $config.Run.Exit             = $true
-          $config.Filter.ExcludeTag    = 'Benchmark'
-          $config.Output.Verbosity     = 'Detailed'
-          $config.TestResult.Enabled   = $true
-          $config.TestResult.OutputPath = "testresults-$env:PESTER_EDITION.xml"
-          Invoke-Pester -Configuration $config
-        env:
-          PESTER_EDITION: ${{ matrix.shell }}
+        shell: cmd
+        run: >
+          ${{ matrix.exe }} -NoProfile -ExecutionPolicy Bypass
+          -File tools\Invoke-Tests.ps1 -ResultsPath testresults-${{ matrix.exe }}.xml
 
       - name: Publish test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pester-${{ matrix.shell }}
+          name: pester-${{ matrix.exe }}
           path: testresults-*.xml
           if-no-files-found: ignore
 
