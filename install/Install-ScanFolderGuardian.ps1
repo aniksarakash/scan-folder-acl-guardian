@@ -146,7 +146,7 @@ function Get-AccountSid {
     param([Parameter(Mandatory)][string]$Account)
 
     if ($BUILT_IN_ACCOUNTS.ContainsKey($Account)) { return [System.Security.Principal.SecurityIdentifier]$BUILT_IN_ACCOUNTS[$Account] }
-    if ($Account -match '^S-1-\d') { return [System.Security.Principal.SecurityIdentifier]$Account }
+    if ($Account -like 'S-1-*') { return [System.Security.Principal.SecurityIdentifier]$Account }
     $name = $Account -replace '^\.\\', "$env:COMPUTERNAME\"
     try {
         return ([System.Security.Principal.NTAccount]$name).Translate([System.Security.Principal.SecurityIdentifier])
