@@ -568,6 +568,31 @@ Describe 'Test-Preflight' {
         $r.Problems -join ' ' | Should -Match 'is a file'
     }
 
+    It 'refuses a root that is a junction, and names the real path' {
+        $real = New-TestFolder 'real'
+        $link = Join-Path $script:root 'link'
+        New-Item -ItemType Junction -Path $link -Target $real | Out-Null
+        $r = Test-Preflight -Path $link -SkipSafetyGuard
+        $r.Passed | Should -BeFalse
+        $r.Problems -join ' ' | Should -Match "is a link.+$([regex]::Escape($real))"
+        (Test-Preflight -Path $real -SkipSafetyGuard).Passed | Should -BeTrue
+    }
+
+    It 'refuses a state file inside the root' {
+        $script:StatePath = Join-Path $script:root 'State\x.json'
+        (Test-Preflight -Path $script:root -SkipSafetyGuard).Problems -join ' ' | Should -Match 'State file'
+    }
+
+    It 'refuses a shared folder group that is missing or is a person' {
+        (Test-Preflight -Path $script:root -SkipSafetyGuard -SharedGroups 'BUILTIN\Users').Passed | Should -BeTrue
+        (Test-Preflight -Path $script:root -SkipSafetyGuard -SharedGroups $script:Me).Problems -join ' ' | Should -Match 'is not a group'
+        (Test-Preflight -Path $script:root -SkipSafetyGuard -SharedGroups 'NOSUCH\ghosts').Passed | Should -BeFalse
+    }
+
+    It 'refuses a domain that does not resolve' {
+        (Test-Preflight -Path $script:root -SkipSafetyGuard -DomainName 'NOSUCHDOMAIN').Passed | Should -BeFalse
+    }
+
     It 'fails on an unresolvable principal before anything is written' {
         $r = Test-Preflight -Path $script:root -Principals @("NOSUCH\ghost-$([guid]::NewGuid().ToString('N'))")
         $r.Passed | Should -BeFalse

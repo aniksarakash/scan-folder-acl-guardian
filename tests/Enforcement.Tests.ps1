@@ -311,6 +311,38 @@ Describe 'How a sweep runs' {
         $script:userFolderAtRootTime | Should -Be (Join-Sid $script:MySid)
     }
 
+    It 'touches no subfolder when it may not change the root' {
+        # Mocked, because an elevated run may change any root.
+        $f = New-TestFolder $script:MyLeaf
+        Mock Test-CanChangeAcl { throw 'Access is denied' }
+
+        $s = Invoke-Sweep -Reason 'startup'
+
+        Get-ExitCode -Summary $s | Should -Be 4
+        $s.RootFailed | Should -BeTrue
+        (Get-Acl -LiteralPath $f).AreAccessRulesProtected | Should -BeFalse
+        (Get-Summary).compliant | Should -BeFalse
+        Test-Path -LiteralPath $script:StatePath | Should -BeFalse
+    }
+
+    It 'still reports a root failure when the root write itself fails' {
+        New-TestFolder $script:MyLeaf | Out-Null
+        Mock Set-ManagedAcl { throw 'Access is denied' } -ParameterFilter { $Path -eq $script:root }
+
+        $s = Invoke-Sweep -Reason 'startup'
+
+        $s.Counts['fixed'] | Should -Be 1
+        Get-ExitCode -Summary $s | Should -Be 4
+        (Get-Summary).rootFailed | Should -BeTrue
+    }
+
+    It 'can tell whether it may change a folder, without changing it' {
+        $before = (Get-Acl -LiteralPath $script:root).Sddl
+        { Test-CanChangeAcl -Path $script:root } | Should -Not -Throw
+        (Get-Acl -LiteralPath $script:root).Sddl | Should -Be $before
+        { Test-CanChangeAcl -Path (Join-Path $script:root 'nope') } | Should -Throw
+    }
+
     It 'writes nothing while the state file is damaged' {
         $f = New-TestFolder 'exposed' -Allow $script:MySid, $script:Everyone -Protected
         New-Item -ItemType Directory -Path (Split-Path $script:StatePath) | Out-Null

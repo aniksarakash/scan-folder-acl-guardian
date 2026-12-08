@@ -202,6 +202,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace ScanFolderGuardian
 {
@@ -240,6 +241,20 @@ namespace ScanFolderGuardian
         {
             if (!MoveFileEx(from, to, 1 | 8))  // replace existing, write through
                 throw new IOException("Cannot replace '" + to + "': " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFile(string path, uint access, int share, IntPtr security,
+            int disposition, int flags, IntPtr template);
+
+        // Opens a folder for changing its permissions and closes it again.
+        public static void TestWriteDac(string path)
+        {
+            // WRITE_DAC | READ_CONTROL, share all, OPEN_EXISTING, BACKUP_SEMANTICS (needed for a folder)
+            using (SafeFileHandle handle = CreateFile(path, 0x60000, 7, IntPtr.Zero, 3, 0x2000000, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
@@ -1223,6 +1238,18 @@ function Get-LookupProblem {
     return ''
 }
 
+function Test-CanChangeAcl {
+    <#
+    .SYNOPSIS
+        Throws when this process may not change a folder's permissions. Writes
+        nothing.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    [ScanFolderGuardian.Native]::TestWriteDac($Path)
+}
+
 function Save-SweepState {
     <#
     .SYNOPSIS
@@ -1355,6 +1382,14 @@ function Invoke-Sweep {
     }
 
     # ----- write -----
+    # The root is written last, so find out first whether it can be. An
+    # under-privileged run must fail here, not after half the subfolders.
+    if ($rootWillChange -and -not $script:IsDryRun) {
+        try { Test-CanChangeAcl -Path $script:Root }
+        catch {
+            return Complete-Sweep @sweep -RootFailed -Problem "cannot change the permissions of '$($script:Root)': $($_.Exception.Message). No subfolder was touched. Run elevated, or as an account with Full Control of the root."
+        }
+    }
     try {
         Save-SweepState -State $state -Children $children -Plans $plans
     }
@@ -1492,8 +1527,12 @@ function Test-Preflight {
     if (-not (Test-Path -LiteralPath $Path)) {
         $problems += "RootPath '$Path' does not exist."
     }
-    elseif (-not (Get-Item -LiteralPath $Path).PSIsContainer) {
+    elseif (-not (Get-Item -LiteralPath $Path -Force).PSIsContainer) {
         $problems += "RootPath '$Path' is a file, not a directory."
+    }
+    elseif (Test-IsLink -Folder (Get-Item -LiteralPath $Path -Force)) {
+        # Reading and writing the ACL of a link leaves the real folder open.
+        $problems += "RootPath '$Path' is a link. Use the real path: '$((Get-Item -LiteralPath $Path -Force).Target -join ', ')'."
     }
 
     if (-not $SkipSafetyGuard) {
