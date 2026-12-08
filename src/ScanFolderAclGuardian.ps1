@@ -1731,80 +1731,209 @@ function Test-Preflight {
 # ---------------------------------------------------------------------------
 # Watcher
 # ---------------------------------------------------------------------------
-function Start-FolderWatcher {
+function New-FolderWatcher {
     <#
     .SYNOPSIS
-        Resident mode: real-time enforcement plus a fallback sweep.
+        Starts watching a folder for new and renamed subfolders.
     .DESCRIPTION
         FileSystemWatcher's internal buffer defaults to 8 KB. On a share serving
         thousands of users, a burst of directory activity overflows it and
-        events are dropped silently, which is exactly the failure the fallback
-        sweep exists to cover. So the buffer is raised to 64 KB and the Error
-        event is subscribed: an overflow triggers an immediate sweep instead of
-        waiting out the interval.
+        events are dropped silently. So the buffer is raised to 64 KB and the
+        Error event is subscribed as well.
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
-        Justification = 'A blocking event loop, not a discrete state change. Every write it performs goes through Set-UserFolderAcl, which honours ShouldProcess and -DryRun.')]
+        Justification = 'Subscribes to events in this process. Changes no system state.')]
     [CmdletBinding()]
+    [OutputType([System.IO.FileSystemWatcher])]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $watcher = New-Object System.IO.FileSystemWatcher $Path
+    try {
+        $watcher.NotifyFilter = [System.IO.NotifyFilters]::DirectoryName
+        $watcher.IncludeSubdirectories = $false
+        $watcher.InternalBufferSize = 64KB
+        # Renamed matters as much as Created: renaming a folder to a username
+        # must produce the same lockdown as creating one.
+        foreach ($name in 'Created', 'Renamed', 'Error') {
+            Register-ObjectEvent -InputObject $watcher -EventName $name -SourceIdentifier "SFAG.$name" | Out-Null
+        }
+        $watcher.EnableRaisingEvents = $true
+    }
+    catch {
+        Remove-FolderWatcher -Watcher $watcher
+        throw
+    }
+    return $watcher
+}
+
+function Remove-FolderWatcher {
+    <#
+    .SYNOPSIS
+        Stops a watcher and drops its queued events.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Unsubscribes from events in this process. Changes no system state.')]
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.IO.FileSystemWatcher]$Watcher)
+
+    $Watcher.Dispose()
+    Get-EventSubscriber | Where-Object { $_.SourceIdentifier -like 'SFAG.*' } | Unregister-Event
+    Get-Event | Where-Object { $_.SourceIdentifier -like 'SFAG.*' } | Remove-Event
+}
+
+function Connect-FolderWatcher {
+    <#
+    .SYNOPSIS
+        Gives the loop a watcher. On failure the loop runs on sweeps alone and
+        tries again later.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Loop)
+
+    try {
+        $Loop.Watcher = New-FolderWatcher -Path $Loop.Path
+        $Loop.WatchFailed = $false
+        Write-GuardianLog ("Watcher active on '{0}'. Real-time enforcement on; fallback sweep every {1}s (silent unless something changes)." -f $Loop.Path, $Loop.IntervalSeconds)
+    }
+    catch {
+        # Said once, not on every attempt.
+        if (-not $Loop.WatchFailed) {
+            Write-GuardianLog -Level 'WARN' -Message "cannot watch '$($Loop.Path)': $($_.Exception.Message) Sweeps go on; trying again every 30s."
+        }
+        $Loop.WatchFailed = $true
+    }
+}
+
+function Receive-FolderEvent {
+    <#
+    .SYNOPSIS
+        Empties the event queue: the paths that changed, each one once, and
+        whether the watcher reported an error.
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param()
+
+    $events = @(Get-Event)
+    $events | Remove-Event
+    return [PSCustomObject]@{
+        Failed = [bool]($events | Where-Object { $_.SourceIdentifier -eq 'SFAG.Error' })
+        Paths  = @($events | Where-Object { $_.SourceIdentifier -in 'SFAG.Created', 'SFAG.Renamed' } |
+                ForEach-Object { $_.SourceEventArgs.FullPath } | Sort-Object -Unique)
+    }
+}
+
+function Get-SecondsUntilSweep {
+    <#
+    .SYNOPSIS
+        Whole seconds until the next sweep is due, 0 when it is.
+    .DESCRIPTION
+        Counted from the last sweep, not from the last event. Waiting a full
+        interval after every event let a busy scan platform put the sweep off
+        all day.
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)][hashtable]$Loop)
+
+    return [int][math]::Max(0, [math]::Ceiling($Loop.IntervalSeconds - $Loop.SinceSweep.Elapsed.TotalSeconds))
+}
+
+function Invoke-WatchCycle {
+    <#
+    .SYNOPSIS
+        One turn of the resident loop: a sweep when one is due, otherwise wait
+        for events and handle everything that is queued.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Loop)
+
+    if (-not $Loop.Watcher) {
+        Connect-FolderWatcher -Loop $Loop
+        # Folders may have appeared while nobody was watching.
+        if ($Loop.Watcher) { $Loop.SweepReason = 'watcher recovery' }
+    }
+
+    $wait = Get-SecondsUntilSweep -Loop $Loop
+    if ($Loop.SweepReason -or $wait -eq 0) {
+        $reason = if ($Loop.SweepReason) { $Loop.SweepReason } else { 'fallback' }
+        $Loop.SweepReason = ''
+        Invoke-Sweep -Reason $reason | Out-Null
+        $Loop.SinceSweep.Restart()
+        return
+    }
+
+    if (-not $Loop.Watcher) { $wait = [math]::Min($wait, 30) }
+    if (-not (Wait-Event -Timeout $wait)) { return }
+    # One pause for the whole batch, to let the creating process finish.
+    if ($Loop.SettleSeconds -gt 0) { Start-Sleep -Seconds $Loop.SettleSeconds }
+    $batch = Receive-FolderEvent
+
+    if ($batch.Failed) {
+        Write-GuardianLog -Level 'WARN' -Message 'FileSystemWatcher reported an error (likely internal buffer overflow). Events may have been dropped; starting a new watcher and running an immediate sweep.'
+        Remove-FolderWatcher -Watcher $Loop.Watcher
+        $Loop.Watcher = $null
+        $Loop.SweepReason = 'watcher recovery'
+        return
+    }
+
+    foreach ($path in $batch.Paths) {
+        # The sweep covers whatever is left of a long batch.
+        if ((Get-SecondsUntilSweep -Loop $Loop) -eq 0) { return }
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
+        if ((Set-UserFolderAcl -FolderPath $path) -eq 'skipped') {
+            Write-GuardianLog ("New folder '{0}' is not a user account. Left as is; only administrators have access." -f $path)
+        }
+    }
+}
+
+function Initialize-WatchLoop {
+    <#
+    .SYNOPSIS
+        Starts watching, then runs the startup sweep. Returns the loop's state,
+        or nothing when the sweep failed.
+    .DESCRIPTION
+        In that order, so a folder created during the sweep is queued instead
+        of missed.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][int]$IntervalSeconds,
         [Parameter(Mandatory)][int]$SettleSeconds
     )
 
-    $watcher = New-Object System.IO.FileSystemWatcher
-    $watcher.Path = $Path
-    $watcher.NotifyFilter = [System.IO.NotifyFilters]::DirectoryName
-    $watcher.IncludeSubdirectories = $false
-    $watcher.InternalBufferSize = 64KB
-    $watcher.EnableRaisingEvents = $true
+    $loop = @{
+        Path = $Path; IntervalSeconds = $IntervalSeconds; SettleSeconds = $SettleSeconds
+        Watcher = $null; WatchFailed = $false; SweepReason = ''; SinceSweep = $null
+    }
+    Connect-FolderWatcher -Loop $loop
+    $summary = Invoke-Sweep -Reason 'startup'
+    if ($summary.RootFailed -or $summary.Aborted) {
+        if ($loop.Watcher) { Remove-FolderWatcher -Watcher $loop.Watcher }
+        return
+    }
+    $loop.SinceSweep = [System.Diagnostics.Stopwatch]::StartNew()
+    return $loop
+}
 
-    $subscriptions = @()
+function Start-FolderWatcher {
+    <#
+    .SYNOPSIS
+        Resident mode: real-time enforcement plus a fallback sweep. Never
+        returns.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'A blocking event loop, not a discrete state change. Every write it performs goes through Set-UserFolderAcl or Invoke-Sweep, which honour ShouldProcess and -DryRun.')]
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Loop)
+
     try {
-        # Renamed matters as much as Created: renaming a folder to a username
-        # must produce the same lockdown as creating one.
-        $subscriptions += Register-ObjectEvent -InputObject $watcher -EventName Created -SourceIdentifier 'SFAG.Created'
-        $subscriptions += Register-ObjectEvent -InputObject $watcher -EventName Renamed -SourceIdentifier 'SFAG.Renamed'
-        $subscriptions += Register-ObjectEvent -InputObject $watcher -EventName Error -SourceIdentifier 'SFAG.Error'
-
-        Write-GuardianLog ("Watcher active on '{0}'. Real-time enforcement on; fallback sweep every {1}s (silent unless something changes)." -f $Path, $IntervalSeconds)
-
-        while ($true) {
-            $evt = Wait-Event -Timeout $IntervalSeconds
-            if (-not $evt) {
-                Invoke-Sweep -Reason 'fallback' | Out-Null
-                continue
-            }
-
-            $sourceId = $evt.SourceIdentifier
-            $evtArgs = $evt.SourceEventArgs
-            Remove-Event -EventIdentifier $evt.EventIdentifier
-
-            if ($sourceId -eq 'SFAG.Error') {
-                Write-GuardianLog -Level 'WARN' -Message 'FileSystemWatcher reported an error (likely internal buffer overflow). Events may have been dropped; running an immediate sweep.'
-                Invoke-Sweep -Reason 'buffer-overflow recovery' | Out-Null
-                continue
-            }
-
-            if ($sourceId -notin @('SFAG.Created', 'SFAG.Renamed')) { continue }
-
-            $newPath = $evtArgs.FullPath
-            # Let the creating process finish before reading its ACL.
-            if ($SettleSeconds -gt 0) { Start-Sleep -Seconds $SettleSeconds }
-            if (-not (Test-Path -LiteralPath $newPath -PathType Container)) { continue }
-
-            $result = Set-UserFolderAcl -FolderPath $newPath
-            if ($result -eq 'skipped') {
-                Write-GuardianLog ("New folder '{0}' is not a user account. Left as is; only administrators have access." -f $newPath)
-            }
-        }
+        while ($true) { Invoke-WatchCycle -Loop $Loop }
     }
     finally {
-        foreach ($s in $subscriptions) {
-            Unregister-Event -SubscriptionId $s.Id -ErrorAction SilentlyContinue
-        }
-        $watcher.EnableRaisingEvents = $false
-        $watcher.Dispose()
+        if ($Loop.Watcher) { Remove-FolderWatcher -Watcher $Loop.Watcher }
         Write-GuardianLog 'Watcher stopped.'
     }
 }
@@ -1852,6 +1981,10 @@ function Invoke-Main {
     }
 
     $approve = @($ApproveFolder -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($ApproveFolder -and -not $approve) {
+        Write-GuardianLog -Level 'ERROR' -Message '-ApproveFolder needs a folder name. Nothing was changed.'
+        return $EXIT_PREFLIGHT
+    }
     $mode = if ($script:IsDryRun) { 'DRY-RUN' } elseif ($approve) { 'approve' } elseif ($SweepOnly) { 'sweep-only' } else { 'resident' }
     Write-GuardianLog "=== Scan Folder ACL Guardian starting: mode=$mode root='$($script:Root)' domain='$Domain' ==="
 
@@ -1878,19 +2011,18 @@ function Invoke-Main {
 
     if ($approve) { return Approve-Folder -Name $approve }
 
-    # ----- startup sweep -----
-    $summary = Invoke-Sweep -Reason 'startup'
-    if ($summary.RootFailed -or $summary.Aborted) {
-        Write-GuardianLog -Level 'ERROR' -Message 'The startup sweep failed; the error above says why. Stopping.'
-        return $EXIT_PREFLIGHT
-    }
-
     if ($SweepOnly -or $script:IsDryRun) {
+        $summary = Invoke-Sweep -Reason 'startup'
         Write-GuardianLog "=== $mode run complete ==="
         return (Get-ExitCode -Summary $summary)
     }
 
-    Start-FolderWatcher -Path $script:Root -IntervalSeconds $SweepIntervalSeconds -SettleSeconds $SettleDelaySeconds
+    $loop = Initialize-WatchLoop -Path $script:Root -IntervalSeconds $SweepIntervalSeconds -SettleSeconds $SettleDelaySeconds
+    if (-not $loop) {
+        Write-GuardianLog -Level 'ERROR' -Message 'The startup sweep failed; the error above says why. Stopping.'
+        return $EXIT_PREFLIGHT
+    }
+    Start-FolderWatcher -Loop $loop
     return $EXIT_CLEAN
 }
 
