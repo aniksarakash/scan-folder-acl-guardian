@@ -173,14 +173,15 @@ Describe 'The install folder' {
         foreach ($path in @($folder) + $writable) { Set-TestAcl -Path $path -Allow $script:MySid, $script:Everyone }
         # Giving a folder away takes an elevated process. The CI job that
         # installs the task makes the real call.
-        Mock Invoke-AclTool { $script:owned = $Argument -join ' ' } -ParameterFilter { $Argument -contains '/setowner' }
+        $script:owned = @()
+        Mock Invoke-AclTool { $script:owned += $Argument[0] } -ParameterFilter { $Argument -contains '/setowner' }
         # 5.1 asks for write access to create a folder that is already there.
         Mock New-Item {}
 
         try {
             Protect-InstallFolder -Path $folder -RunAsSid $sid
 
-            $script:owned | Should -Be "$folder /setowner *S-1-5-32-544 /T /L /Q"
+            $script:owned | Should -Be (@($folder) + $writable)
             $acl = Get-Acl -LiteralPath $folder
             $acl.AreAccessRulesProtected | Should -BeTrue
             $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
@@ -190,6 +191,33 @@ Describe 'The install folder' {
         }
         finally {
             foreach ($path in @($folder) + $writable) { Set-TestAcl -Path $path -Allow $script:MySid }
+        }
+    }
+}
+
+Describe 'A link in the install folder that appears after the check' {
+    It 'is not followed' {
+        $script:work = New-TestRoot
+        $target = New-TestRoot
+        $behind = Join-Path $target 'inner'
+        New-Item -ItemType Directory -Path $behind | Out-Null
+        Set-TestAcl -Path $behind -Allow $script:MySid, 'S-1-5-19'
+        $before = (Get-Acl -LiteralPath $behind).Sddl
+        $folder = Join-Path $script:work 'app'
+        New-Item -ItemType Directory -Path "$folder\Logs", "$folder\State" | Out-Null
+        New-Item -ItemType Junction -Path "$folder\Logs\old" -Target $target | Out-Null
+        Mock Invoke-AclTool {} -ParameterFilter { $Argument -contains '/setowner' }
+        Mock New-Item {}
+
+        try {
+            { Protect-InstallFolder -Path $folder -RunAsSid 'S-1-5-18' } | Should -Throw '*is a link*'
+            (Get-Acl -LiteralPath $behind).Sddl | Should -Be $before
+        }
+        finally {
+            foreach ($path in $folder, "$folder\Logs", "$folder\State") { Set-TestAcl -Path $path -Allow $script:MySid }
+            [System.IO.Directory]::Delete("$folder\Logs\old")
+            Remove-TestRoot $script:work
+            Remove-TestRoot $target
         }
     }
 }
@@ -268,34 +296,58 @@ Describe 'The scheduled task' {
             $script:calls = @()
             $script:taskState = 'Running'
             Mock Get-ScheduledTask { [PSCustomObject]@{ State = $script:taskState } }
-            Mock Stop-ScheduledTask { $script:calls += 'stop'; $script:taskState = 'Ready' }
+            Mock Disable-ScheduledTask { $script:calls += 'disable' }
+            Mock Enable-ScheduledTask { $script:calls += 'enable' }
+            Mock Protect-InstallFolder { $script:calls += 'folder' }
+            Mock Grant-TaskAccount { $script:calls += "grant $Sid" }
+            Mock Stop-ScheduledTask { $script:calls += 'stop'; $script:taskState = 'Disabled' }
             Mock Start-ScheduledTask { $script:calls += 'start' }
             Mock Register-ScheduledTask { $script:calls += "register force=$Force" }
             Set-Content -LiteralPath "$($script:work)\new.ps1" -Value 'new'
             Set-Content -LiteralPath "$($script:work)\app.ps1" -Value 'old'
+            New-Item -ItemType Directory -Path (Join-Path $script:work 'State') | Out-Null
             $script:install = @{
                 SourceScript = "$($script:work)\new.ps1"; InstalledScript = "$($script:work)\app.ps1"; Definition = @{ TaskName = 'sfag-test'; Action = Get-TaskPart Action }
+                RunAsSid = 'S-1-5-18'
+            }
+            function Get-OldTask {
+                param([string]$State, [string]$UserId = 'SYSTEM')
+                [PSCustomObject]@{ State = $State; Principal = [PSCustomObject]@{ UserId = $UserId } }
             }
         }
         AfterEach { Remove-TestRoot $script:work }
 
-        It 'stops the old one, and never deletes it' {
-            Install-GuardianTask @script:install -Existing ([PSCustomObject]@{ State = 'Running' })
-            $script:calls -join ', ' | Should -Be 'stop, register force=True'
+        It 'stops an old one that is <_>, keeps its triggers from starting it, and never deletes it' -ForEach 'Running', 'Ready' {
+            # One that was Ready can have been started since.
+            Install-GuardianTask @script:install -Existing (Get-OldTask $_)
+            $script:calls -join ', ' | Should -Be 'disable, stop, folder, register force=True'
             Get-Content -LiteralPath "$($script:work)\app.ps1" | Should -Be 'new'
         }
 
-        It 'puts the old script and task back when registering fails' {
+        It 'puts back an old task that was <state> and ran as <user> when registering fails' -ForEach @(
+            @{ state = 'Running'; user = 'SYSTEM'; undo = 'enable, start, grant S-1-5-18' }
+            @{ state = 'Running'; user = 'NT AUTHORITY\LOCAL SERVICE'; undo = 'enable, start, grant S-1-5-19' }
+            @{ state = 'Running'; user = 'S-1-5-20'; undo = 'enable, start, grant S-1-5-20' }
+            @{ state = 'Running'; user = 'NOSUCH\ghost'; undo = 'enable, start' }
+            @{ state = 'Ready'; user = 'SYSTEM'; undo = 'enable, grant S-1-5-18' }
+            @{ state = 'Disabled'; user = 'SYSTEM'; undo = 'grant S-1-5-18' }
+        ) {
             Mock Register-ScheduledTask { throw 'wrong password' }
-            { Install-GuardianTask @script:install -Existing ([PSCustomObject]@{ State = 'Running' }) } | Should -Throw 'wrong password'
-            $script:calls -join ', ' | Should -Be 'stop, start'
+            { Install-GuardianTask @script:install -Existing (Get-OldTask $state $user) } | Should -Throw 'wrong password'
+            $script:calls -join ', ' | Should -Be "disable, stop, folder, $undo"
             Get-Content -LiteralPath "$($script:work)\app.ps1" | Should -Be 'old'
+        }
+
+        It 'starts the old task again when the install folder cannot be closed' {
+            Mock Protect-InstallFolder { throw 'is a link' }
+            { Install-GuardianTask @script:install -Existing (Get-OldTask 'Running') } | Should -Throw 'is a link'
+            $script:calls -join ', ' | Should -Be 'disable, stop, enable, start, grant S-1-5-18'
         }
 
         It 'starts nothing after a failed first install' {
             Mock Register-ScheduledTask { throw 'wrong password' }
             { Install-GuardianTask @script:install -Existing $null } | Should -Throw 'wrong password'
-            $script:calls.Count | Should -Be 0
+            $script:calls -join ', ' | Should -Be 'folder'
         }
 
         It 'gives up on a task that does not stop' {
@@ -314,7 +366,7 @@ Describe 'The scheduled task' {
             Mock Assert-GuardianDryRun { $script:calls += 'check'; $script:checked = $Setting }
             Mock Get-ScheduledTask { $script:existingTask }
             Mock Get-TaskDefinition { $script:disabled = [bool]$Disabled; $script:argument = $Argument; @{ TaskName = $TaskName } }
-            Mock Protect-InstallFolder { $script:calls += 'folder' }
+            Mock Protect-InstallFolder { throw 'called outside Install-GuardianTask' }
             Mock Install-GuardianTask { $script:calls += 'task' }
             Mock Start-ScheduledTask { $script:calls += 'start' }
 
@@ -338,7 +390,7 @@ Describe 'The scheduled task' {
 
         It 'leaves a first install disabled, and passes each list as one string' {
             Invoke-Install
-            $script:calls -join ', ' | Should -Be 'check, folder, task'
+            $script:calls -join ', ' | Should -Be 'check, task'
             $script:disabled | Should -BeTrue
             $script:argument | Should -Match ([regex]::Escape('-ServiceAccount "NT AUTHORITY\LOCAL SERVICE,NT AUTHORITY\NETWORK SERVICE" -SharedFolder "inbox=Users|tmp"'))
             $script:argument | Should -Match ([regex]::Escape("-RootPath ""$($script:work)"" "))
@@ -351,7 +403,7 @@ Describe 'The scheduled task' {
             $script:existingTask = [PSCustomObject]@{ State = 'Disabled' }
             $StartNow = $true
             Invoke-Install
-            $script:calls -join ', ' | Should -Be 'check, folder, task, start, check, folder, task, start'
+            $script:calls -join ', ' | Should -Be 'check, task, start, check, task, start'
             $script:disabled | Should -BeFalse
         }
 

@@ -8,10 +8,11 @@
 
       1. runs the guardian once as a dry run, so you see what it would do. If
          that fails, nothing is installed and an existing task is left alone.
-      2. creates the install folder, where only administrators can write, and
+      2. stops a task that is already there.
+      3. creates the install folder, where only administrators can write, and
          copies the script into it.
-      3. registers the scheduled task. A task that is already there is stopped
-         and replaced in one step. If that fails, the old one is started again.
+      4. registers the scheduled task, over the old one if there is one. If
+         step 3 or 4 fails, the old one is put back.
 
     The task starts one minute after boot. A second trigger fires every five
     minutes and starts the guardian only when it is not running.
@@ -136,13 +137,15 @@ function Test-Elevated {
 function Get-AccountSid {
     <#
     .SYNOPSIS
-        The SID of an account. Throws when the name does not resolve.
+        The SID of an account, given by name or as a SID. Throws when the name
+        does not resolve.
     #>
     [CmdletBinding()]
     [OutputType([System.Security.Principal.SecurityIdentifier])]
     param([Parameter(Mandatory)][string]$Account)
 
     if ($BUILT_IN_ACCOUNTS.ContainsKey($Account)) { return [System.Security.Principal.SecurityIdentifier]$BUILT_IN_ACCOUNTS[$Account] }
+    if ($Account -match '^S-1-\d') { return [System.Security.Principal.SecurityIdentifier]$Account }
     $name = $Account -replace '^\.\\', "$env:COMPUTERNAME\"
     try {
         return ([System.Security.Principal.NTAccount]$name).Translate([System.Security.Principal.SecurityIdentifier])
@@ -343,6 +346,21 @@ function Invoke-AclTool {
     if ($LASTEXITCODE -ne 0) { throw "icacls $($Argument -join ' ') failed with exit code $LASTEXITCODE." }
 }
 
+function Grant-TaskAccount {
+    <#
+    .SYNOPSIS
+        Lets a task account other than SYSTEM write its log and state file.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$Sid
+    )
+
+    if ($Sid.Value -eq 'S-1-5-18') { return }
+    foreach ($name in 'Logs', 'State') { Invoke-AclTool (Join-Path $Path $name), '/grant', "*$($Sid.Value):(OI)(CI)M", '/L', '/Q' }
+}
+
 function Protect-InstallFolder {
     <#
     .SYNOPSIS
@@ -353,7 +371,9 @@ function Protect-InstallFolder {
         then run anything as SYSTEM. Whoever owns a file can change its
         permissions, so the owners are replaced as well.
 
-        A task account other than SYSTEM has to write its log and state file.
+        Works from the top down and not with icacls /T, which goes through a
+        junction. A folder is closed before anybody looks into it, so nobody
+        can still put a junction there.
     #>
     [CmdletBinding()]
     param(
@@ -362,7 +382,7 @@ function Protect-InstallFolder {
     )
 
     New-Item -ItemType Directory -Path $Path -Force | Out-Null
-    Invoke-AclTool $Path, '/setowner', '*S-1-5-32-544', '/T', '/L', '/Q'
+    Invoke-AclTool $Path, '/setowner', '*S-1-5-32-544', '/L', '/Q'
 
     # In one write, so the folder is never open in between.
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
@@ -375,12 +395,22 @@ function Protect-InstallFolder {
     if ($PSVersionTable.PSVersion.Major -gt 5) { [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $acl) }
     else { $info.SetAccessControl($acl) }
 
-    $writable = (Join-Path $Path 'Logs'), (Join-Path $Path 'State')
-    New-Item -ItemType Directory -Path $writable -Force | Out-Null
-    Invoke-AclTool "$Path\*", '/reset', '/T', '/L', '/Q'
-    if ($RunAsSid.Value -ne 'S-1-5-18') {
-        foreach ($folder in $writable) { Invoke-AclTool $folder, '/grant', "*$($RunAsSid.Value):(OI)(CI)M", '/Q' }
+    New-Item -ItemType Directory -Path (Join-Path $Path 'Logs'), (Join-Path $Path 'State') -Force | Out-Null
+
+    $level = @(Get-ChildItem -LiteralPath $Path -Force)
+    while ($level) {
+        $level = @(
+            foreach ($item in $level) {
+                Invoke-AclTool $item.FullName, '/setowner', '*S-1-5-32-544', '/L', '/Q'
+                Invoke-AclTool $item.FullName, '/reset', '/L', '/Q'
+                # Read again: until now its owner could turn it into a link.
+                $closed = Get-Item -LiteralPath $item.FullName -Force
+                if ($closed.LinkType) { throw "'$($closed.FullName)' is a link. Remove it first." }
+                if ($closed.PSIsContainer) { Get-ChildItem -LiteralPath $closed.FullName -Force }
+            }
+        )
     }
+    Grant-TaskAccount -Path $Path -Sid $RunAsSid
 }
 
 # ---------------------------------------------------------------------------
@@ -473,10 +503,13 @@ function Wait-TaskStopped {
 function Install-GuardianTask {
     <#
     .SYNOPSIS
-        Copies the script and registers the task, replacing an older one.
+        Prepares the install folder, copies the script and registers the task,
+        replacing an older one.
     .DESCRIPTION
-        The old task is never deleted first. When anything fails, the old
-        script is put back and the old task is started again if it was running.
+        The old task is disabled first, because its five-minute trigger could
+        start it again in between, and it would go on with the old settings. It
+        is never deleted. When anything fails, the old script, the access of
+        the old task's account and the old task are put back.
     #>
     [CmdletBinding()]
     param(
@@ -486,25 +519,34 @@ function Install-GuardianTask {
         [Parameter()][AllowNull()][object]$Existing
     )
 
-    $name = $Definition['TaskName']
-    $wasRunning = $Existing -and $Existing.State -eq 'Running'
+    $task = @{ TaskName = $Definition['TaskName']; TaskPath = '\' }
+    $folder = Split-Path -Path $InstalledScript -Parent
+    # An account that no longer resolves could not run the old task either.
+    $oldSid = if ($Existing) { try { Get-AccountSid -Account $Existing.Principal.UserId } catch { $null } }
     [byte[]]$oldScript = if (Test-Path -LiteralPath $InstalledScript) { [System.IO.File]::ReadAllBytes($InstalledScript) }
+    $copying = $false
     try {
-        Copy-Item -LiteralPath $SourceScript -Destination $InstalledScript -Force
-        if ($wasRunning) {
-            Stop-ScheduledTask -TaskName $name -TaskPath '\'
-            Wait-TaskStopped -TaskName $name
+        if ($Existing) {
+            Disable-ScheduledTask @task | Out-Null
+            Stop-ScheduledTask @task
+            Wait-TaskStopped -TaskName $task['TaskName']
         }
+        Protect-InstallFolder -Path $folder -RunAsSid $RunAsSid
+        Write-Step "Only administrators can write to $folder" 'OK'
+        $copying = $true
+        Copy-Item -LiteralPath $SourceScript -Destination $InstalledScript -Force
         Register-ScheduledTask @Definition -Force | Out-Null
     }
     catch {
         $problem = $_
         try {
-            if ($oldScript) { [System.IO.File]::WriteAllBytes($InstalledScript, $oldScript) }
-            if ($wasRunning) {
-                Start-ScheduledTask -TaskName $name -TaskPath '\'
-                Write-Step "The new task could not be registered. The old one is running again." 'WARN'
-            }
+            # Enabled first: if a later step fails, its trigger still starts it.
+            $wasEnabled = $Existing -and $Existing.State -ne 'Disabled'
+            if ($wasEnabled) { Enable-ScheduledTask @task | Out-Null }
+            if ($copying -and $oldScript) { [System.IO.File]::WriteAllBytes($InstalledScript, $oldScript) }
+            if ($wasEnabled -and $Existing.State -eq 'Running') { Start-ScheduledTask @task }
+            if ($oldSid -and (Test-Path -LiteralPath (Join-Path $folder 'State'))) { Grant-TaskAccount -Path $folder -Sid $oldSid }
+            if ($wasEnabled) { Write-Step 'The new task could not be installed. The old one is back.' 'WARN' }
         }
         catch {
             Write-Step "The old task could not be put back: $($_.Exception.Message)" 'FAIL'
@@ -596,9 +638,7 @@ function Invoke-Install {
     $argument = Get-GuardianArgument -ScriptPath $installedScript -Setting $setting
     $definition = Get-TaskDefinition -TaskName $TaskName -Argument $argument -RunAsUser $RunAsUser -RunAsPassword $password -Disabled:(-not $start)
 
-    Protect-InstallFolder -Path $target -RunAsSid $runAsSid
-    Write-Step "Only administrators can write to $target" 'OK'
-    Install-GuardianTask -SourceScript $sourceScript -InstalledScript $installedScript -Definition $definition -Existing $existing
+    Install-GuardianTask -SourceScript $sourceScript -InstalledScript $installedScript -Definition $definition -RunAsSid $runAsSid -Existing $existing
     Write-Step "Scheduled task '$TaskName' registered (runs as $RunAsUser)" 'OK'
 
     if ($start) {
