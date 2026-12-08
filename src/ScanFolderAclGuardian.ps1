@@ -190,6 +190,9 @@ $SYNC = [System.Security.AccessControl.FileSystemRights]::Synchronize
 # BUILTIN\Guests, and Domain Users / Domain Guests of any domain.
 $BROAD_SID_PATTERN = '^(S-1-1-0|S-1-5-(11|4|2|7)|S-1-5-32-54[56]|S-1-5-21-.+-51[34])$'
 
+# The built-in Administrator of this machine or of any domain.
+$ADMINISTRATOR_SID_PATTERN = '^S-1-5-21-.+-500$'
+
 # SYSTEM and BUILTIN\Administrators.
 $SYSTEM_SIDS = [System.Security.Principal.SecurityIdentifier[]]@('S-1-5-18', 'S-1-5-32-544')
 
@@ -963,7 +966,9 @@ function Get-ConflictReason {
         entries do: somebody else's account, or a deleted one, on a folder the
         name's owner has no entry on. A folder already locked to administrators
         counts as well, because that is what a quarantine looks like after the
-        state file is lost. Inherited entries say nothing about ownership.
+        state file is lost. Inherited entries say nothing about ownership, and
+        neither does the built-in Administrator, who often has an entry on a
+        folder made or repaired by hand.
     #>
     [CmdletBinding()]
     [OutputType([string])]
@@ -985,6 +990,7 @@ function Get-ConflictReason {
     $own = @($Grants | Where-Object { -not $_.IsInherited } | ForEach-Object { $_.IdentityReference })
     if ($Sid -in $own) { return '' }
     foreach ($other in $own) {
+        if ($other.Value -match $ADMINISTRATOR_SID_PATTERN) { continue }
         $account = Find-Account -Sid $other
         if ($account.NotFound) { return "it has an entry for a deleted account, $other" }
         if ($account.Error -ne 0) { throw "looking up $other failed with Windows error $($account.Error)." }

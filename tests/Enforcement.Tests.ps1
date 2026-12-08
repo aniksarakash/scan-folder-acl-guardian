@@ -153,6 +153,15 @@ Describe 'A folder that was somebody else''s' {
         (Get-Summary).compliant | Should -BeTrue
     }
 
+    It 'is not assumed because the built-in Administrator has an entry' {
+        $f = New-TestFolder $script:MyLeaf -Allow 'S-1-5-32-544', "$($script:GuestSid.AccountDomainSid)-500" -Protected
+
+        (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 0
+        Get-AllowSid $f | Should -Be (Join-Sid $script:MySid)
+        Invoke-Sweep -Reason 'fallback' | Out-Null
+        (Get-Summary).compliant | Should -BeTrue
+    }
+
     It 'is not assumed because the root hands down a personal entry' {
         $f = New-TestFolder $script:MyLeaf
         # The folder inherits the others, and not the owner of the name.
