@@ -1,150 +1,137 @@
 # Troubleshooting
 
-Every entry here is a failure that actually happened, either in production or
-while building the test suite.
+Start with the log. For the installed task it is
+`C:\Program Files\ScanFolderAclGuardian\Logs\ScanFolderACL.log`.
 
-## Preflight fails with "SeSecurityPrivilege"
+## Exit code 4, or the task stops right after it starts
 
-```
-PREFLIGHT FAILED: the current account cannot read security descriptors on 'D:\Scans'
-```
+Nothing was changed, unless the last error is `setting root ACL`. The `ERROR`
+lines in the log say what is wrong:
 
-The account running the guardian lacks the privilege needed to read (and
-therefore write) a security descriptor's audit portion.
+| Message | What to do |
+| --- | --- |
+| `RootPath '...' does not exist` | Correct the path. Without `-RootPath` the script looks for `C:\Scans`. |
+| `RootPath '...' is a link` | Use the real path, which the message shows. |
+| `... is a drive root` / `... inside the protected system path` | Use a folder of its own. `-Force` overrides this, at your own risk. |
+| `Domain '...' does not resolve`, `Principal '...' does not resolve to a SID` | Check the name, `-Domain` and the server's trust with the domain. At startup the resident guardian keeps trying for about five minutes. |
+| `None of N folder names is a user account` | Wrong `-Domain`, or the platform does not name folders after `sAMAccountName`. If they really are shared folders, list them with `-SharedFolder`. |
+| `N of M known user accounts stopped resolving at once` | Usually a domain problem. If the people really left, move their folders out of the root. |
+| `State file '...' is damaged` | Restore it from a backup, or [delete it](RUNBOOK.md#the-state-file). |
+| `cannot enumerate '...'`, `cannot change the permissions of '...'` | Run elevated, or as an account with Full Control of the root. |
 
-- Running interactively? Start an **elevated** PowerShell. Being a member of
-  Administrators is not enough; the privilege is only present in an elevated
-  token.
-- Running as a scheduled task? Set the task to **Run with highest privileges**,
-  or run it as `SYSTEM`, which is the installer default.
-- Running as a domain service account against a remote share? That account
-  needs local rights on the file server, not just share permissions.
+## A warning about SeSecurityPrivilege, or "Not running elevated"
 
-The check is deliberately at startup. Discovering this half-way through 3,000
-folders would leave a tree in two different states.
+These are warnings, and the guardian goes on. Start PowerShell with *Run as
+administrator*; being a member of Administrators is not enough. For a scheduled
+task, use `SYSTEM` or tick *Run with highest privileges*.
 
-## Every sweep "fixes" the same folders
+Without elevation folder owners are not checked, and writes can fail on folders
+that the account may not change.
 
-The sweep reports `fixed` for the same folders forever and the log never goes
-quiet. Three causes, in order of likelihood:
+## Every sweep fixes the same folders
 
-**1. The same identity is in two desired-ACE sets.** If an account is passed as
-both `-ServiceAccount` and `-BrowseGroup`, .NET merges the two ACEs into one
-when the descriptor is read back. The merged ACE matches neither desired entry,
-so the folder is rewritten every time. Pick one role per identity.
+Something else changes the permissions back. Look for a second copy of the
+guardian on the same root first, then for a Group Policy, a replication partner,
+or a backup or migration tool that writes permissions.
 
-**2. Something else is rewriting the ACL.** A Group Policy preference, a DFS
-replication partner, a backup agent restoring permissions, or a second copy of
-the guardian pointed at the same root. Check for a second scheduled task first;
-that one is common.
+One account in two roles, for example as `-ServiceAccount` and as
+`-BrowseGroup`, does not cause this. It gets one entry, with the higher rights.
 
-**3. The rights you asked for are not the rights NTFS stores.** `Modify` is
-stored as `Modify, Synchronize`. The guardian compares bitwise for exactly this
-reason, but a custom `-UserRights` combination that NTFS normalises differently
-can still churn. Stick to the values in the `ValidateSet`.
+## A user cannot open their own folder
 
-## Folders are skipped: "does not resolve to an account"
+- **The folder is new.** Access comes after about 3 seconds.
+- **The log says it "is not given to" them.** It is
+  [quarantined](RUNBOOK.md#quarantined-folders).
+- **The folder opens, but a file in it does not.** The scan platform writes to a
+  temp folder first and then moves the file, which keeps the permissions of the
+  temp folder. Let the platform write straight into the user folder, or copy
+  instead of move. For the files that are there already, see
+  [step 4 of the runbook](RUNBOOK.md#step-4-reset-the-contents-once).
+- **The guardian is not running.** See below.
 
-The folder name is not a `sAMAccountName` in the configured domain. Common
-reasons, all legitimate:
+## A department lost access to its shared folder
 
-- **The platform names folders differently.** Some configurations use the
-  display name (`John Doe`) or the email prefix. Nothing will resolve. Fix it
-  at the scan platform, not here.
-- **The wrong `-Domain`.** In a multi-domain forest, `$env:USERDOMAIN` on the
-  file server may not be the domain the users live in.
-- **A genuinely shared folder.** A department drop box. This is the case the
-  behaviour exists for: the guardian will not invent an owner for it.
-- **A leaver.** The account is gone, the folder remains.
+It was not listed. Add it with `-SharedFolder 'name=GROUP'` and
+[install again](RUNBOOK.md#change-a-setting). Give the group as `DOMAIN\group`,
+or as `BUILTIN\group` for a local one. It must be a group, not a user.
 
-Skipped is safe: the folder can only have inherited the already-restrictive
-root ACL. But if such a folder carries its own broad-group ACE, it is locked to
-administrators and reported as `warned`, and somebody needs to look at it.
+## Folders are skipped
 
-## "Access to the path ... is denied" writing the log
+`skipped` means that the folder name is not a user account and that only
+administrators can open the folder. That is safe, and it is not logged. If it
+should have been a user's folder, check the name and `-Domain`. On a file server
+in another domain than the users, the default is the wrong one.
 
-Almost always because the log or the JSON summary was pointed *inside* the
-managed root. Once the guardian protects the root, only SYSTEM, Administrators
-and the service account can write there, so an operator running the script by
-hand loses their own telemetry at the exact moment they need it.
+## A file in a locked folder can still be read by others
 
-Preflight now warns about this. Put the log somewhere outside the root:
-`C:\ProgramData\Guardian\` or the install directory's `Logs\` folder, which is
-where it defaults.
+It has its own permissions, or it was moved in with them. The guardian checks
+the user folders, not their contents. See
+[step 4 of the runbook](RUNBOOK.md#step-4-reset-the-contents-once).
 
-## The sweep reports "0 folder(s), 0 error(s)" and everything looks fine
+## New folders are not handled within seconds
 
-If you are on v1.0.0 or later, it cannot: an unreadable root is reported as an
-error with `rootFailed: true`, `compliant: false` and a non-zero exit.
+1. **Is the task running?** `(Get-ScheduledTask ScanFolderAclGuardian).State`
+   should say `Running`. After a first install without `-StartNow` it is
+   `Disabled`.
+2. **Is the root on this server?** `FileSystemWatcher` is not reliable over the
+   network. Run the guardian on the server that owns the volume.
+3. **Does the log mention a watcher error or `cannot watch`?** Then folders are
+   handled by the sweeps until the watcher is back.
 
-If you see a genuine zero on a tree you know has folders, the root really is
-empty (check the path, check for a typo, check you are not looking at a DFS
-link whose target moved). The one thing it no longer means is "the guardian
-could not read the root and said nothing".
+The sweep every 10 minutes catches the folder in any case.
 
-This was a real defect in the pre-release code. `Get-ChildItem -ErrorAction
-SilentlyContinue` turned an access-denied into an empty collection, and the
-sweep cheerfully reported perfect compliance over a tree where not one folder
-was being enforced. There is now a regression test that fails if that behaviour
-ever returns.
+## The task shows "Last Run Result" 0x800710E0
 
-## New folders are not being locked in real time
+Normal. Every five minutes a trigger tries to start the guardian, and Windows
+refuses because it is already running. Check `State` and the age of the JSON
+summary instead.
 
-Check, in this order:
+## The monitor says UNKNOWN or "last sweep was ... ago"
 
-1. **Is the task running?** `Get-ScheduledTask ScanFolderAclGuardian | Get-ScheduledTaskInfo`.
-   `LastTaskResult` of `0` on a *resident* task means it exited, which is not
-   what you want.
-2. **Is the root a local path?** `FileSystemWatcher` over SMB is unreliable and
-   silently so. Run the guardian on the server that owns the volume.
-3. **Are events overflowing?** At very high folder-creation rates the kernel
-   buffer overflows. The guardian raises it to 64 KB and converts an overflow
-   into an immediate full sweep, so you get slower enforcement rather than none.
-   The log line to look for mentions the watcher error.
-4. **Is the settle delay too long for your test?** Default is 3 seconds. Create
-   a folder and wait 5 before concluding anything.
+- A dry run wrote to the same summary file. Give dry runs their own
+  `-JsonSummaryPath`.
+- The guardian is not running, or its preflight fails. A failed preflight writes
+  no summary, so the old one just gets older. The log says why.
 
-Regardless of the cause, the 10-minute fallback sweep will catch the folder.
-Real-time is an optimisation; the sweep is the guarantee.
+## The monitor stays on WARNING
 
-## Task Scheduler: "The user account does not have permission to run this task"
+A warning repeats on every sweep until somebody deals with it: a quarantined
+folder, an unlisted folder that is open to somebody, or a link. The log names
+the folder.
 
-`RunAsUser` needs **Log on as a batch job** (`SeBatchLogonRight`). The installer
-checks for this and prints the fix rather than letting the scheduler fail with
-its own less helpful message.
+## "Access to the path is denied" for the log file
 
-Grant it via Group Policy: *Computer Configuration > Windows Settings >
-Security Settings > Local Policies > User Rights Assignment > Log on as a batch
-job*. Or use `SYSTEM`, which needs no password and no rights assignment.
+The log or the summary is inside the scan root, where only administrators and
+the service account can write. The preflight warns about this. Put them outside
+the root.
+
+## The installer stops
+
+- **"The dry run failed"**: see [exit code 4](#exit-code-4-or-the-task-stops-right-after-it-starts).
+  An existing task is left alone.
+- **"InstallPath holds other files"** or **"is a link"**: the installer replaces
+  the permissions of that folder, so it wants a real one of its own.
+
+## The task does not start with a custom account
+
+It needs the **Log on as a batch job** right. Grant it through Group Policy:
+*Computer Configuration > Windows Settings > Security Settings > Local Policies
+> User Rights Assignment*. Or use `SYSTEM`.
 
 ## Windows PowerShell 5.1: "The member Access is already present"
 
-```
-Get-Acl : The member 'Access' is already present.
-```
+The PowerShell type data on the machine is broken. It is not a fault in this
+script. Confirm it with `powershell.exe -NoProfile -Command "Get-Acl C:\"`. If
+that fails too, repair the machine. PowerShell 7 is not affected.
 
-This is a broken PowerShell type-data cache on the machine, not a fault in this
-script. Duplicate `System.Security.AccessControl.ObjectSecurity` type entries
-break `Get-Acl`, `Set-Acl` and `Get-Credential` for every script on the box.
-
-Confirm it is environmental: `powershell.exe -NoProfile -Command "Get-Acl C:\"`.
-If that fails too, the machine needs fixing. PowerShell 7 uses a separate type
-system and is unaffected, which makes `pwsh` a usable workaround while you
-investigate. The guardian supports both editions, and CI tests both.
-
-## Getting more detail
+## Look at one folder
 
 ```powershell
-# Full trace of one folder's decision path
-.\src\ScanFolderAclGuardian.ps1 -RootPath 'D:\Scans' -SweepOnly -DryRun -Verbose
-
-# What the ACL actually is right now
-(Get-Acl -LiteralPath 'D:\Scans\a.smith').Access |
-    Format-Table IdentityReference, FileSystemRights, IsInherited, InheritanceFlags -AutoSize
-
-# Is inheritance actually disabled?
-(Get-Acl -LiteralPath 'D:\Scans\a.smith').AreAccessRulesProtected
+$acl = Get-Acl -LiteralPath 'D:\Scans\a.smith'
+$acl.Access | Format-Table IdentityReference, FileSystemRights, IsInherited, InheritanceFlags -AutoSize
+$acl.AreAccessRulesProtected    # True: inheritance is off
+$acl.Owner
 ```
 
-If you open an issue, include the exit code, the JSON summary and the relevant
-log lines **with the domain, host name, share path and user names redacted**.
+If you open an issue, include the exit code, the JSON summary and the log lines,
+**with the domain, host name, share path and user names redacted**.

@@ -1,184 +1,382 @@
 # Runbook
 
-Operational procedures for Scan Folder ACL Guardian. Written for the person who
-has to do this on a Tuesday afternoon on a live share.
+How to put Scan Folder ACL Guardian on a live share, run it, and take it off
+again. Run every command in an **elevated** PowerShell on the server that owns
+the volume, unless it says otherwise.
 
 ## Before you touch anything
 
-1. **Know what the share is used for.** If any folder under the root is a
-   deliberate shared drop box, write its name down now. The guardian will flag
-   it as a warning rather than lock it, but you want to recognise the warning
-   when it appears rather than investigate it.
-2. **Confirm the naming convention.** The guardian matches a folder name to
-   `DOMAIN\<foldername>`. If your scan platform creates folders named by
-   display name or email prefix rather than `sAMAccountName`, stop: nothing
-   will resolve and every folder will be skipped.
-3. **Take a permissions snapshot.** This is your rollback.
+1. **List the shared folders.** Any folder under the root that does not belong
+   to one user goes into `-SharedFolder`, as `'name=GROUP'`. Use just `'name'`
+   for a folder that only administrators and service accounts need, such as the
+   scan platform's temp folder. A shared folder that you do not list can lose
+   its users on the first enforcing run.
+2. **Check the naming convention.** The guardian matches a folder name to the
+   user account `DOMAIN\<foldername>`. If your scan platform names folders after
+   display names or email addresses, stop and change that first. With five or
+   more unlisted folders and not one user account among them, the guardian
+   refuses to run and exits with `4`, even in a dry run.
+3. **Deal with leavers.** Move the folders of people who have left out of the
+   root. This matters most before the first run. If a leaver's username already
+   belongs to somebody new, the guardian can only tell from entries on the
+   folder itself. A folder that just inherited its access from the root carries
+   no trace of the leaver, and **the new person gets it**.
+4. **Check the share permissions.** Users need Change on the SMB share, not Full
+   Control. See [Share permissions](#share-permissions).
+5. **Take a permissions snapshot.** This is your rollback. It covers the root
+   and its subfolders, not the files inside them. The file lists user names, so
+   keep it where only administrators can read it.
 
 ```powershell
-Get-ChildItem 'D:\Scans' -Directory |
+$root = 'D:\Scans'
+New-Item -ItemType Directory 'C:\rollback' -Force | Out-Null
+
+@(Get-Item -LiteralPath $root -Force) + @(Get-ChildItem -LiteralPath $root -Directory -Force) |
+    Where-Object { -not $_.LinkType } |
     ForEach-Object {
         [PSCustomObject]@{
             Path = $_.FullName
-            Sddl = (Get-Acl -LiteralPath $_.FullName).Sddl
+            Sddl = (Get-Acl -LiteralPath $_.FullName).GetSecurityDescriptorSddlForm('Access')
         }
-    } | Export-Csv 'C:\rollback\scans-acl-before.csv' -NoTypeInformation
+    } | Export-Csv 'C:\rollback\scans-acl-before.csv' -NoTypeInformation -Encoding UTF8
 ```
 
 ## Step 1: audit, change nothing
 
-Always the first run. It writes nothing at all.
+A dry run changes no permissions and no state file. It writes only its log and,
+if you ask for one, the JSON summary.
 
 ```powershell
+New-Item -ItemType Directory 'C:\Temp' -Force | Out-Null
+
 .\src\ScanFolderAclGuardian.ps1 `
     -RootPath 'D:\Scans' `
     -Domain 'CONTOSO' `
     -ServiceAccount 'svc_scan_acl' `
     -BrowseGroup 'CONTOSO\Domain Users' `
+    -SharedFolder 'Team-Inbox=Team Leads', 'tmp' `
     -SweepOnly -DryRun `
     -LogFile 'C:\Temp\guardian-audit.log' `
     -JsonSummaryPath 'C:\Temp\guardian-audit.json'
 ```
 
-Read `guardian-audit.log` end to end. You are looking for three things:
+Read the log from start to end. The real run makes the same decisions, as long
+as nothing changes in between.
 
-- **`would lock ... (Modify)`** lines: the normal case. Count them and sanity
-  check the count against your headcount.
-- **`does not resolve to an account`** lines: folders whose name is not a user.
-  Every one of these needs a decision before you go live.
-- **Anything else.** Errors during a dry run mean the account you are running
-  as cannot read the tree, and enforcement will not go better.
+| Line | Meaning |
+| --- | --- |
+| `would lock '...' to CONTOSO\... (Modify)` | The normal case. The number should be close to your number of users. |
+| `would set shared folder '...'` | A folder you listed with `-SharedFolder`. |
+| `... is open only through the root. Locking the root takes it away from: ...` | Not a user account. These people lose access. If they need it, list the folder. |
+| `would lock '...' to administrators only: it is not a user account, yet its ACL grants a broad group` | The same, for a folder with its own entry for a group such as Everyone. |
+| `... is not a user account and is open to: ... Left as it is.` | Not changed, but reported on every sweep until you list it or remove that access. |
+| `would lock '...' to administrators only. '...' is not given to ...` | The folder looks like somebody else's. See [Quarantined folders](#quarantined-folders). |
+| `... is a link to ...` | A junction or symbolic link. The folder behind it is not protected. Replace it with a real folder. |
 
-Exit code `1` here means "changes are pending", which is expected on a first
-audit. Exit `4` means preflight failed and you should fix that first.
+Folders that are not accounts and that only administrators can open are counted
+as `skipped` and get no line.
 
-## Step 2: pilot on a subset
+The exit code is `1` when changes are pending and `2` when there are warnings as
+well. Both are normal here. With `4` the sweep did not happen; the last `ERROR`
+lines say why. PowerShell itself also exits with `1` when it rejects a
+parameter, but then there is no log.
 
-Do not enforce 3,000 folders as your first write. Copy a representative sample
-into a scratch root on the same volume, and run the guardian against that:
+## Step 2: try it on a pilot root
+
+Do not make the whole tree your first write. Create empty folders with the same
+names in a pilot root on the same volume:
 
 ```powershell
 New-Item -ItemType Directory 'D:\Scans-pilot' | Out-Null
-Get-ChildItem 'D:\Scans' -Directory | Select-Object -First 40 |
+Get-ChildItem 'D:\Scans' -Directory | Select-Object -First 20 |
     ForEach-Object { New-Item -ItemType Directory (Join-Path 'D:\Scans-pilot' $_.Name) | Out-Null }
 
 .\src\ScanFolderAclGuardian.ps1 -RootPath 'D:\Scans-pilot' -Domain 'CONTOSO' `
     -ServiceAccount 'svc_scan_acl' -BrowseGroup 'CONTOSO\Domain Users' -SweepOnly
 ```
 
-Then verify from a **user's** machine, not yours:
+Share the pilot root and check it from a **user's** computer, not yours:
 
 ```powershell
-# As a normal user: your own folder should open
-Get-ChildItem '\FILE-SRV01\Scans-pilot\a.smith'
+# Signed in as a.smith: your own folder opens
+Get-ChildItem '\\FILE-SRV01\Scans-pilot\a.smith'
 
-# And someone else's should not
-Get-ChildItem '\FILE-SRV01\Scans-pilot\j.doe'
-# Access to the path is denied.  <- this is the whole project working
+# and somebody else's does not
+Get-ChildItem '\\FILE-SRV01\Scans-pilot\j.doe'
+# Access to the path is denied.
 ```
 
-This staged pilot is exactly how the production deployment was validated: 40
-folders first, checked by hand from a standard user account, then the full
-tree.
-
-## Step 3: enforce for real
+## Step 3: install and enforce
 
 ```powershell
-.\src\ScanFolderAclGuardian.ps1 -RootPath 'D:\Scans' -Domain 'CONTOSO' `
-    -ServiceAccount 'svc_scan_acl' -BrowseGroup 'CONTOSO\Domain Users' -SweepOnly
-```
-
-Expect exit `1` (changes applied) on the first run and exit `0` on the second.
-If the second run still reports fixes, something is fighting you: see
-[TROUBLESHOOTING.md](TROUBLESHOOTING.md#every-sweep-fixes-the-same-folders).
-
-## Step 4: install as a resident task
-
-```powershell
-# Elevated
 .\install\Install-ScanFolderGuardian.ps1 `
     -RootPath 'D:\Scans' `
     -Domain 'CONTOSO' `
     -ServiceAccount 'svc_scan_acl' `
     -BrowseGroup 'CONTOSO\Domain Users' `
-    -StartNow
+    -SharedFolder 'Team-Inbox=Team Leads', 'tmp'
 ```
 
-The installer defaults to running the task as `SYSTEM`, which needs no stored
-password and holds every privilege required on a local volume. Use a domain
-service account only when the scan folder lives on a remote share; that account
-then needs **Log on as a batch job**, and the installer checks for it and tells
-you how to grant it.
-
-Verify:
+The installer first does a dry run of its own. If that fails, it installs
+nothing. Then it copies the script to `C:\Program Files\ScanFolderAclGuardian`
+and registers the task **disabled**, so nothing is enforced yet. Start it when
+you are ready:
 
 ```powershell
-Get-ScheduledTask ScanFolderAclGuardian | Get-ScheduledTaskInfo
+Enable-ScheduledTask -TaskName 'ScanFolderAclGuardian'
+Start-ScheduledTask  -TaskName 'ScanFolderAclGuardian'
+```
+
+With `-StartNow` the installer does this itself. The first sweep locks the user
+folders one by one and the root last.
+
+Check the result:
+
+```powershell
+(Get-ScheduledTask ScanFolderAclGuardian).State     # Running
 Get-Content 'C:\Program Files\ScanFolderAclGuardian\Logs\ScanFolderACL.log' -Tail 20
+Get-Content 'C:\Program Files\ScanFolderAclGuardian\Logs\last-sweep.json'
 ```
 
-## Step 5: wire up monitoring
+`State` is what counts. The task's *Last Run Result* is normally `0x800710E0`
+(shown by PowerShell as `2147946720`): every five minutes a trigger tries to
+start the guardian and is refused because it is already running. Do not alert on
+it.
 
-Point the task at a JSON summary and alert on two conditions.
+The first sweep reports `"compliant": false`, because it had to change things.
+The next one, ten minutes later, should report `true`. If it keeps reporting
+fixes, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#every-sweep-fixes-the-same-folders).
 
-```powershell
-$s = Get-Content 'C:\ProgramData\Guardian\summary.json' -Raw | ConvertFrom-Json
+### Which account runs the task
 
-# 1. The guardian is unhappy
-if (-not $s.compliant) { Send-Alert "Scan ACL guardian: not compliant" }
+The default is `SYSTEM`. It needs no stored password and has every right it
+needs on a local volume. If you pass another account with `-RunAsUser`:
 
-# 2. The guardian has stopped running (no sweep in 30 minutes)
-$age = (Get-Date) - [datetime]$s.timestamp
-if ($age.TotalMinutes -gt 30) { Send-Alert "Scan ACL guardian: stale summary" }
-```
+- Make it an administrator, or list it with `-ServiceAccount` as well. Otherwise
+  the first sweep takes away its access to the root. If it is not an
+  administrator, folder owners are not checked (`"ownerChecked": false`).
+- It needs the **Log on as a batch job** right. The installer checks and tells
+  you how to grant it.
+- A name ending in `$` is a Group Managed Service Account and needs no password.
 
-Configure both. `compliant:false` catches a guardian that is running and losing;
-file age catches one that is not running at all. The second is the one people
-forget, and it is the one that matters at 3 a.m.
+The automated tests cover these accounts only with a simulated Task Scheduler,
+so try yours on a test server first.
 
-## Routine operations
+## Step 4: reset the contents once
 
-**Add a service account** (a second scan platform, a backup agent):
-re-run the installer with both accounts in `-ServiceAccount`. It re-registers
-the task in place.
+The guardian sets the permissions of the user folders, **not of the files and
+folders inside them**. Most contents inherit the new permissions by themselves.
+Two kinds do not:
 
-**Change the sweep interval:** `-SweepIntervalSeconds`. Below about 60 seconds
-on a large tree you are just burning I/O; the watcher already covers the
-real-time case.
+- items that had their own entry, for example for Everyone;
+- items **moved** in from another folder on the same volume, which keep the
+  permissions they had there.
 
-**Rotate logs:** automatic at `-MaxLogSizeMB` (10 MB default), keeping
-`-LogRetentionCount` (5) files.
+Windows lets users skip the check on parent folders, so anybody who knows the
+path can still open such a file. The guardian does not see it and reports
+`compliant: true`.
 
-**Read what happened last night:** the log records events only. A quiet log is
-a compliant tree, not a broken guardian; confirm with the JSON summary's
-timestamp.
-
-## Rollback
-
-```powershell
-# Stop enforcing
-Stop-ScheduledTask  ScanFolderAclGuardian
-Disable-ScheduledTask ScanFolderAclGuardian
-
-# Remove the task and hand the folders back to inheritance
-.\install\Uninstall-ScanFolderGuardian.ps1 -RestoreInheritance -RootPath 'D:\Scans'
-
-# Remove the installed files too
-.\install\Uninstall-ScanFolderGuardian.ps1 -RemoveFiles
-```
-
-`-RestoreInheritance` re-enables inheritance and converts the explicit ACEs into
-inherited ones rather than dropping them, so no folder is left with an empty
-DACL part-way through. It restores *inheritance*, not the original ACLs. If you
-need the exact previous state, replay the SDDL snapshot from step 0:
+Reset the contents of each user folder once after the first enforcing sweep, and
+again from time to time if your scan platform moves files into place. The
+state file lists the user folders, so shared and quarantined folders are left
+alone:
 
 ```powershell
-Import-Csv 'C:\rollback\scans-acl-before.csv' | ForEach-Object {
-    $acl = Get-Acl -LiteralPath $_.Path
-    $acl.SetSecurityDescriptorSddlForm($_.Sddl)
-    [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]::new($_.Path), $acl)
+$state = 'C:\Program Files\ScanFolderAclGuardian\State\ApprovedFolders.json'
+$folders = (Get-Content -LiteralPath $state -Raw -Encoding UTF8 | ConvertFrom-Json).folders |
+    Where-Object { $_.sid } | ForEach-Object { $_.path }
+
+foreach ($folder in $folders) {
+    try {
+        $links = @(
+            Get-Item -LiteralPath $folder -Force -ErrorAction Stop
+            Get-ChildItem -LiteralPath $folder -Recurse -Force -Attributes Directory+ReparsePoint -ErrorAction Stop
+        ) | Where-Object { $_.LinkType }
+    }
+    catch { Write-Warning "Skipped '$folder': $($_.Exception.Message)"; continue }
+    if ($links) { Write-Warning "Skipped '$folder', there is a link in it: $(@($links)[0].FullName)"; continue }
+
+    icacls "$folder\*" /reset /T /C /L /Q
 }
 ```
 
-Think hard before you run that. The state you are restoring is the state where
-everybody could read everybody's payslips.
+- **Keep the `\*`.** Without it, `icacls` resets the user folder itself, and the
+  owner is locked out until the next sweep.
+- **Keep the link check.** `icacls /T` goes through junctions, even with `/L`. A
+  user could put one in their own folder that points at another folder, and your
+  elevated command would reset the permissions there. Nothing stops a user from
+  adding one between the check and the reset, so do this while users are off the
+  share.
+- The snapshot does not cover the contents, so this step cannot be undone with
+  it. Entries somebody added on purpose inside a user folder are removed too.
+
+## Step 5: monitoring
+
+[`examples/monitor-check.ps1`](../examples/monitor-check.ps1) is a
+Nagios/Icinga-style probe. Give it the file the installed task writes:
+
+```powershell
+.\examples\monitor-check.ps1 -SummaryPath 'C:\Program Files\ScanFolderAclGuardian\Logs\last-sweep.json'
+$LASTEXITCODE     # 0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN
+```
+
+If you build your own check, alert on two things: `compliant` is not `true`, and
+`timestampUtc` is older than 30 minutes. The second one is easy to forget, and
+it is the only sign of a guardian that has stopped. A failed preflight writes no
+summary at all, so only the age shows it.
+
+`compliant` is `false` for the sweep that made a correction, and stays `false`
+as long as a warning repeats. Two warnings do not repeat, because the same sweep
+closes the folder: one about a broad group, and one about a folder that was open
+only through the root. So read the log after the first sweep.
+
+## Routine operations
+
+### Someone leaves
+
+1. Archive or delete what the retention rules say, and **move the folder out of
+   the root**, before the username can be given to somebody else.
+2. If you leave the folder, nobody but administrators can open it once the
+   account is deleted, and it is counted as `skipped`. If a new person later
+   gets the same username, the folder is quarantined instead of handed over.
+
+Do this first when many people leave at once. When more than
+half of the known accounts (at least five) stop resolving between two sweeps,
+the guardian assumes that the lookups are broken and changes nothing.
+
+### Someone gets a new username
+
+The folder keeps its old name, so the guardian warns that it "is not a user
+account and is open to" the new name. Rename the folder to the new username. If
+the scan platform has already created one, move the files into it and delete the
+old folder.
+
+### Quarantined folders
+
+The log says `'D:\Scans\j.doe' is not given to CONTOSO\j.doe`, with a reason:
+
+- the name belonged to a different account when the folder was approved;
+- or there is no record yet, and the folder has an entry for another user or a
+  deleted account, and none for the person who has the name now;
+- or there is no record yet, and the folder was already locked to
+  administrators.
+
+It is locked to administrators and reported on every sweep until you decide.
+
+1. Look at what is in the folder and whose it is.
+2. Move out everything that does not belong to the person who has the name now.
+   They get whatever is left.
+3. Approve it:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+    -File 'C:\Program Files\ScanFolderAclGuardian\ScanFolderAclGuardian.ps1' `
+    -RootPath 'D:\Scans' -Domain 'CONTOSO' -ServiceAccount 'svc_scan_acl' `
+    -ApproveFolder 'j.doe'
+```
+
+Use the **same settings as the installed task** and the **installed copy** of
+the script. A copy somewhere else has its own state file, which the task never
+reads. The installer prints the exact command when it finishes. Several names go
+into one string, separated by `|`. The running guardian picks the approval up by
+itself.
+
+Do not add entries to a quarantined folder by hand.
+
+### The state file
+
+`State\ApprovedFolders.json` in the install folder records which account each
+folder was approved for. Include it in the server's backup.
+
+If it is **lost**, the guardian starts again from the permissions on disk.
+Quarantined folders stay locked, because a folder locked to administrators is
+not handed out without a record. There is one exception: if somebody has added
+an entry for the built-in Administrator account to it, the folder is handed to
+the person who has the name.
+
+If it is **damaged**, nothing is changed and the sweep ends with `aborted`.
+Restore it from a backup, or delete it to start again as above.
+
+### Change a setting
+
+Run the installer again with **all** the settings, not only the new one. It
+replaces the task, and starts it if the old one was enabled.
+
+`-SweepIntervalSeconds`, `-MaxLogSizeMB`, `-LogRetentionCount`,
+`-SettleDelaySeconds` and `-UserRights` are settings of the script, and the
+installer does not have them. Add them to the arguments of the task in Task
+Scheduler. Installing again removes them. If you make the sweep interval longer,
+raise the age limit of your monitor as well.
+
+### Share permissions
+
+NTFS permissions are the guardian's job. The permissions of the SMB share are
+yours:
+
+- Give users **Change**, not Full Control. The owner of a file can always change
+  its permissions. With Change on the share, Windows refuses that over the
+  network.
+- Turn on access-based enumeration, so that users see only the folders they can
+  open.
+
+```powershell
+Get-SmbShareAccess -Name 'Scans'
+
+# Example for a share that gives Everyone Full Control
+Grant-SmbShareAccess  -Name 'Scans' -AccountName 'BUILTIN\Administrators' -AccessRight Full
+Grant-SmbShareAccess  -Name 'Scans' -AccountName 'CONTOSO\Domain Users' -AccessRight Change
+Grant-SmbShareAccess  -Name 'Scans' -AccountName 'CONTOSO\svc_scan_acl' -AccessRight Change
+Revoke-SmbShareAccess -Name 'Scans' -AccountName 'Everyone'
+
+Set-SmbShare -Name 'Scans' -FolderEnumerationMode AccessBased
+```
+
+## Rollback
+
+**Stop enforcing** and keep the permissions as they are:
+
+```powershell
+Disable-ScheduledTask -TaskName 'ScanFolderAclGuardian'
+Stop-ScheduledTask    -TaskName 'ScanFolderAclGuardian'
+```
+
+Disable first, or the five-minute trigger can start it again.
+
+**Remove the guardian.** This also changes **no permissions**. The folders stay
+locked, and new folders can be opened only by administrators and the service
+account:
+
+```powershell
+.\install\Uninstall-ScanFolderGuardian.ps1                 # the task
+.\install\Uninstall-ScanFolderGuardian.ps1 -RemoveFiles    # and the script, logs and state file
+```
+
+**Turn inheritance back on.** This asks first, or takes `-Force`:
+
+```powershell
+.\install\Uninstall-ScanFolderGuardian.ps1 -RestoreInheritance -RootPath 'D:\Scans'
+```
+
+The entries the guardian made stay, and whatever the parent folder grants is
+added to them. It does not bring back entries that the guardian removed.
+
+**Go back to the exact permissions from before.** Remove or disable the task
+first, or the next sweep undoes this. Then replay the snapshot. The root comes
+first in the file, so that the subfolders inherit the right entries again. It
+works in Windows PowerShell 5.1 and PowerShell 7:
+
+```powershell
+Import-Csv 'C:\rollback\scans-acl-before.csv' -Encoding UTF8 | ForEach-Object {
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm($_.Sddl, 'Access')
+    $folder = Get-Item -LiteralPath $_.Path -Force
+    if ($PSVersionTable.PSVersion.Major -gt 5) { [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $acl) }
+    else { $folder.SetAccessControl($acl) }
+}
+```
+
+Only the access entries are restored, not the owners. Folders created after the
+snapshot are not in it and stay as they are.
+
+Think before you run either of the last two. They bring back the state in which
+users could read each other's scans.
