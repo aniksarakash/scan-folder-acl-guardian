@@ -81,6 +81,90 @@ jobs:
           path: testresults-*.xml
           if-no-files-found: ignore
 
+  # The unit tests mock the Task Scheduler. This is the only place where the
+  # task is really installed, so it runs on the throwaway runner and nowhere
+  # else. The root is not in TEMP: that is below C:\Users, which the guardian
+  # refuses.
+  task:
+    name: Install and uninstall the task
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    env:
+      ScanRoot: C:\sfag-ci\Common Scans
+      AppDir: C:\sfag-ci-app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: |
+          New-Item -ItemType Directory -Path $env:ScanRoot, "$env:ScanRoot\$env:USERNAME", "$env:ScanRoot\inbox" | Out-Null
+          # An install folder that an ordinary user could change.
+          New-Item -ItemType Directory -Path "$env:AppDir\Logs" | Out-Null
+          .\install\Install-ScanFolderGuardian.ps1 -RootPath "$env:ScanRoot\" -InstallPath $env:AppDir -Domain $env:COMPUTERNAME `
+              -ServiceAccount 'NT AUTHORITY\LOCAL SERVICE', 'NT AUTHORITY\NETWORK SERVICE' -SharedFolder 'inbox=BUILTIN\Users'
+          if ((Get-ScheduledTask ScanFolderAclGuardian).State -ne 'Disabled') { throw 'A first install must leave the task disabled.' }
+
+      - name: Install again and start, from PowerShell 7
+        shell: pwsh
+        run: |
+          .\install\Install-ScanFolderGuardian.ps1 -RootPath "$env:ScanRoot\" -InstallPath $env:AppDir -Domain $env:COMPUTERNAME `
+              -ServiceAccount 'NT AUTHORITY\LOCAL SERVICE', 'NT AUTHORITY\NETWORK SERVICE' -SharedFolder 'inbox=BUILTIN\Users' -StartNow
+
+      - name: Check the task, the install folder and the first sweep
+        run: |
+          $json = "$env:AppDir\Logs\last-sweep.json"
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $json); $i++) { Start-Sleep -Seconds 2 }
+          Get-Content "$env:AppDir\Logs\ScanFolderACL.log"
+          $summary = Get-Content $json -Raw | ConvertFrom-Json
+          if ($summary.dryRun -or $summary.errors -or $summary.warned -or $summary.fixed -lt 3) { throw "Unexpected summary: $summary" }
+
+          $task = Get-ScheduledTask ScanFolderAclGuardian
+          if ($task.State -ne 'Running') { throw "The task is $($task.State)." }
+          $repeat = @($task.Triggers | Where-Object { $_.Repetition.Interval -eq 'PT5M' -and -not $_.Repetition.Duration })
+          if ($task.Triggers.Count -ne 2 -or $repeat.Count -ne 1) { throw 'The triggers are wrong.' }
+
+          $user = (Get-Acl "$env:ScanRoot\$env:USERNAME").Access
+          if ($user.Count -ne 5 -or $user.IsInherited -contains $true) { throw "Wrong permissions: $($user | Out-String)" }
+          foreach ($path in $env:AppDir, "$env:AppDir\Logs", "$env:AppDir\State", "$env:AppDir\ScanFolderAclGuardian.ps1") {
+              $acl = Get-Acl $path
+              if ($acl.Owner -ne 'BUILTIN\Administrators') { throw "$path belongs to $($acl.Owner)." }
+              if ($acl.Access.Count -ne 3) { throw "Wrong permissions on ${path}: $($acl.Access | Out-String)" }
+          }
+
+      - name: Install over the running task
+        run: |
+          $old = (Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%sfag-ci-app%ScanFolderAclGuardian.ps1%' AND Name = 'powershell.exe'").ProcessId
+          .\install\Install-ScanFolderGuardian.ps1 -RootPath $env:ScanRoot -InstallPath $env:AppDir -Domain $env:COMPUTERNAME `
+              -ServiceAccount 'NT AUTHORITY\LOCAL SERVICE,NT AUTHORITY\NETWORK SERVICE' -SharedFolder 'inbox=BUILTIN\Users'
+          Start-Sleep -Seconds 10
+          $new = @(Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%sfag-ci-app%ScanFolderAclGuardian.ps1%' AND Name = 'powershell.exe'")
+          if (@($old).Count -ne 1 -or $new.Count -ne 1 -or $new[0].ProcessId -eq $old) { throw "Expected one new guardian. Old: $old. New: $($new.ProcessId)." }
+
+      - name: Uninstall
+        run: |
+          .\install\Uninstall-ScanFolderGuardian.ps1 -InstallPath $env:AppDir -RemoveFiles -RestoreInheritance -RootPath $env:ScanRoot -Force
+          if (Get-ScheduledTask ScanFolderAclGuardian -ErrorAction SilentlyContinue) { throw 'The task is still there.' }
+          if (Test-Path $env:AppDir) { throw 'The files are still there.' }
+          if ((Get-Acl "$env:ScanRoot\$env:USERNAME").AreAccessRulesProtected) { throw 'Inheritance was not restored.' }
+
+      # Disabled in the copy: this only checks that Windows accepts the file.
+      - name: Import the task XML
+        run: |
+          $xml = New-Object System.Xml.XmlDocument
+          $xml.Load((Resolve-Path install/ScanFolderAclGuardian.xml).Path)
+          $xml.Task.Principals.Principal.UserId = 'S-1-5-18'
+          $logon = $xml.Task.Principals.Principal.SelectSingleNode('*[local-name()="LogonType"]')
+          $logon.ParentNode.RemoveChild($logon) | Out-Null
+          $xml.Task.Settings.Enabled = 'false'
+          $xml.Save("$env:RUNNER_TEMP\task.xml")
+          schtasks /Create /TN sfag-xml /XML "$env:RUNNER_TEMP\task.xml" /RU SYSTEM
+          if ($LASTEXITCODE -ne 0) { throw 'schtasks rejected the XML.' }
+          if ((Get-ScheduledTask sfag-xml).Triggers.Count -ne 2) { throw 'The triggers are wrong.' }
+          Unregister-ScheduledTask sfag-xml -Confirm:$false
+
   secrets:
     name: No secrets in tree
     runs-on: ubuntu-latest
