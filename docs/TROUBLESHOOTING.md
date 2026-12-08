@@ -121,8 +121,8 @@ It needs the **Log on as a batch job** right. Grant it through Group Policy:
 ## Windows PowerShell 5.1: "The member Access is already present"
 
 The PowerShell type data on the machine is broken. It is not a fault in this
-script. Confirm it with `powershell.exe -NoProfile -Command "Get-Acl C:Windows"`. If
-that fails too, repair the machine. PowerShell 7 is not affected.
+script. Confirm it with `powershell.exe -NoProfile -Command "Get-Acl C:\Windows"`.
+If that fails too, repair the machine. PowerShell 7 is not affected.
 
 ## Look at one folder
 
