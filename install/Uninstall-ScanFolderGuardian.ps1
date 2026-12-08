@@ -1,19 +1,18 @@
 #Requires -Version 5.1
-#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     Removes the Scan Folder ACL Guardian scheduled task and, optionally, its files.
 
 .DESCRIPTION
-    Stops and unregisters the scheduled task, then optionally deletes the install
-    directory.
+    Run it from an elevated PowerShell. Stops and unregisters the scheduled
+    task, then optionally deletes the install directory.
 
     It does NOT revert the NTFS permissions the guardian applied. That is
     deliberate: those permissions are the security fix, and silently re-exposing
     every user's scanned documents on uninstall would be the worst possible
-    default. If you genuinely want the old inheritance back, -RestoreInheritance
-    will re-enable it on the root and each subfolder, and it asks for
-    confirmation first because it undoes the protection.
+    default. -RestoreInheritance turns inheritance back on for the root and each
+    subfolder. Because that undoes the protection, it asks first, unless you
+    pass -Force.
 
 .PARAMETER TaskName
     Scheduled task to remove.
@@ -22,14 +21,23 @@
     Install directory to delete when -RemoveFiles is given.
 
 .PARAMETER RemoveFiles
-    Delete the install directory, including its logs.
+    Delete the install directory, including its logs and the state file that
+    records which account each folder was approved for.
 
 .PARAMETER RestoreInheritance
     Re-enable ACL inheritance on RootPath and its subfolders, undoing the
-    isolation. Requires -RootPath.
+    isolation. Requires -RootPath. The guardian's own entries stay; what the
+    parent folder grants is added to them. This does not bring back entries the
+    guardian removed: for that, restore your permission snapshot.
 
 .PARAMETER RootPath
     Scan root, required only with -RestoreInheritance.
+
+.PARAMETER Force
+    Do not ask before -RestoreInheritance. For automation.
+
+.PARAMETER DotSourceOnly
+    Load the functions without executing. Used by the test suite.
 
 .EXAMPLE
     .\Uninstall-ScanFolderGuardian.ps1
@@ -38,6 +46,11 @@
 
 .EXAMPLE
     .\Uninstall-ScanFolderGuardian.ps1 -RemoveFiles
+
+.EXAMPLE
+    .\Uninstall-ScanFolderGuardian.ps1 -RestoreInheritance -RootPath 'D:\Scans'
+
+    Removes the task, asks, and then turns inheritance back on.
 
 .NOTES
     Author : Anik Sarker Akash
@@ -49,7 +62,9 @@ param(
     [Parameter()][string]$InstallPath = 'C:\Program Files\ScanFolderAclGuardian',
     [Parameter()][switch]$RemoveFiles,
     [Parameter()][switch]$RestoreInheritance,
-    [Parameter()][string]$RootPath
+    [Parameter()][string]$RootPath,
+    [Parameter()][switch]$Force,
+    [Parameter()][switch]$DotSourceOnly
 )
 
 Set-StrictMode -Version Latest
@@ -60,7 +75,13 @@ function Write-Step {
     Write-Information -MessageData "  $Message" -InformationAction Continue
 }
 
-Write-Information -MessageData "`nScan Folder ACL Guardian - uninstaller`n" -InformationAction Continue
+function Test-Elevated {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    return ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
 
 # DirectoryInfo.SetAccessControl() is a .NET Framework instance method that was
 # not carried into .NET Core, so it exists under Windows PowerShell 5.1 and not
@@ -93,72 +114,129 @@ function Set-DirectoryAcl {
     else { $info.SetAccessControl($Acl) }
 }
 
-# ----- 1. the scheduled task -----
-$task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if ($task) {
-    if ($PSCmdlet.ShouldProcess($TaskName, 'Stop and unregister scheduled task')) {
-        if ($task.State -eq 'Running') {
-            Stop-ScheduledTask -TaskName $TaskName
-            Write-Step "Stopped task '$TaskName'."
-        }
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Step "Unregistered task '$TaskName'."
+function Uninstall-GuardianTask {
+    <#
+    .SYNOPSIS
+        Stops the task and removes it.
+    .DESCRIPTION
+        Removing a task does not end its running copy, so that has to stop
+        first. The task is disabled before that, because its five-minute
+        trigger could start a new copy in between.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][string]$TaskName,
+        [Parameter()][int]$TimeoutSeconds = 30
+    )
+
+    $task = @{ TaskName = $TaskName; TaskPath = '\' }
+    if (-not (Get-ScheduledTask @task -ErrorAction SilentlyContinue)) {
+        Write-Step "No scheduled task named '$TaskName' found; nothing to unregister."
+        return
     }
-}
-else {
-    Write-Step "No scheduled task named '$TaskName' found; nothing to unregister."
+    if (-not $PSCmdlet.ShouldProcess($TaskName, 'Stop and unregister scheduled task')) { return }
+
+    Disable-ScheduledTask @task | Out-Null
+    Stop-ScheduledTask @task
+    $waited = [System.Diagnostics.Stopwatch]::StartNew()
+    while ((Get-ScheduledTask @task).State -eq 'Running') {
+        if ($waited.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw "Task '$TaskName' did not stop within $TimeoutSeconds seconds. It is disabled, but not removed." }
+        Start-Sleep -Milliseconds 500
+    }
+    Unregister-ScheduledTask @task -Confirm:$false
+    Write-Step "Stopped and unregistered task '$TaskName'."
 }
 
-# ----- 2. the files -----
-if ($RemoveFiles) {
-    if (Test-Path -LiteralPath $InstallPath) {
-        if ($PSCmdlet.ShouldProcess($InstallPath, 'Delete install directory and logs')) {
-            Remove-Item -LiteralPath $InstallPath -Recurse -Force
-            Write-Step "Deleted $InstallPath (including logs)."
-        }
-    }
-    else {
-        Write-Step "Install directory '$InstallPath' not found."
-    }
-}
-else {
-    Write-Step "Files left in place at $InstallPath. Pass -RemoveFiles to delete them."
+function Confirm-Restore {
+    <#
+    .SYNOPSIS
+        Asks, whatever $ConfirmPreference says, unless -Force is given. Throws
+        when nobody can answer.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter()][switch]$Force
+    )
+
+    return $Force -or $PSCmdlet.ShouldContinue("Re-enable inheritance on '$Path' and every folder in it?", 'Undo the protection')
 }
 
-# ----- 3. optionally undo the protection -----
-if ($RestoreInheritance) {
-    if (-not $RootPath) {
-        throw '-RestoreInheritance requires -RootPath so it knows which tree to re-open.'
-    }
-    if (-not (Test-Path -LiteralPath $RootPath)) {
-        throw "RootPath '$RootPath' does not exist."
-    }
+function Restore-Inheritance {
+    <#
+    .SYNOPSIS
+        Turns inheritance back on for the scan root and its subfolders.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter()][switch]$Force
+    )
 
-    $folders = @(Get-ChildItem -LiteralPath $RootPath -Directory -ErrorAction SilentlyContinue)
+    # A link has its own ACL, and the guardian never wrote to one.
+    $folders = @(Get-ChildItem -LiteralPath $Path -Directory -Force | Where-Object { -not $_.LinkType } | ForEach-Object { $_.FullName })
     Write-Warning @"
-This will re-enable inheritance on '$RootPath' and its $($folders.Count) subfolder(s).
+This will re-enable inheritance on '$Path' and its $($folders.Count) subfolder(s).
 
 Every per-user scan folder will go back to inheriting from the parent, which is
 the exposure this tool was built to close. Users' scanned documents may become
 readable by other users again.
 "@
 
-    if ($PSCmdlet.ShouldProcess($RootPath, 'Re-enable ACL inheritance on the root and every subfolder')) {
-        foreach ($path in @($RootPath) + $folders.FullName) {
-            try {
-                $acl = Get-Acl -LiteralPath $path
-                # ($false, $true): stop protecting the DACL and convert the
-                # explicit ACEs to inherited ones rather than dropping them, so
-                # no path is left with an empty DACL mid-operation.
-                $acl.SetAccessRuleProtection($false, $true)
-                Set-DirectoryAcl -Path $path -Acl $acl
-                Write-Step "Inheritance restored: $path"
-            }
-            catch {
-                Write-Warning "Could not restore inheritance on '$path': $($_.Exception.Message)"
-            }
+    if (-not $PSCmdlet.ShouldProcess($Path, 'Re-enable ACL inheritance on the root and every subfolder')) { return }
+    if (-not (Confirm-Restore -Path $Path -Force:$Force)) {
+        Write-Step 'Permissions left as they are.'
+        return
+    }
+
+    foreach ($folder in @($Path) + $folders) {
+        try {
+            $acl = Get-Acl -LiteralPath $folder
+            # The entries on the folder stay, and the parent's are added to
+            # them. The second argument only means something when protection
+            # is being turned on.
+            $acl.SetAccessRuleProtection($false, $false)
+            Set-DirectoryAcl -Path $folder -Acl $acl
+            Write-Step "Inheritance restored: $folder"
+        }
+        catch {
+            Write-Warning "Could not restore inheritance on '$folder': $($_.Exception.Message)"
         }
     }
 }
 
-Write-Information -MessageData "`nDone.`n" -InformationAction Continue
+function Invoke-Uninstall {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    if (-not (Test-Elevated)) { throw 'Run this uninstaller from an elevated PowerShell (Run as administrator).' }
+    Write-Information -MessageData "`nScan Folder ACL Guardian - uninstaller`n" -InformationAction Continue
+
+    # Checked before anything is removed.
+    if ($RestoreInheritance) {
+        if (-not $RootPath) { throw '-RestoreInheritance requires -RootPath so it knows which tree to re-open.' }
+        if (-not (Test-Path -LiteralPath $RootPath -PathType Container)) { throw "RootPath '$RootPath' does not exist." }
+    }
+
+    Uninstall-GuardianTask -TaskName $TaskName
+
+    if (-not $RemoveFiles) {
+        Write-Step "Files left in place at $InstallPath. Pass -RemoveFiles to delete them."
+    }
+    elseif (-not (Test-Path -LiteralPath $InstallPath)) {
+        Write-Step "Install directory '$InstallPath' not found."
+    }
+    elseif ($PSCmdlet.ShouldProcess($InstallPath, 'Delete install directory, logs and state file')) {
+        Remove-Item -LiteralPath $InstallPath -Recurse -Force
+        Write-Step "Deleted $InstallPath (including its logs and state file)."
+    }
+
+    if ($RestoreInheritance) {
+        Restore-Inheritance -Path ($PSCmdlet.GetUnresolvedProviderPathFromPSPath($RootPath)) -Force:$Force
+    }
+    Write-Information -MessageData "`nDone.`n" -InformationAction Continue
+}
+
+# Dot-source guard: the tests load the functions without removing anything.
+if (-not $DotSourceOnly -and $MyInvocation.InvocationName -ne '.') { Invoke-Uninstall }
