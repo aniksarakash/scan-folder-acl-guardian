@@ -1154,6 +1154,23 @@ function Test-IsLink {
     return [bool]$Folder.LinkType -or [ScanFolderGuardian.Native]::HasLinkTag($Folder.FullName.TrimEnd('\'))
 }
 
+function Test-NameReachable {
+    <#
+    .SYNOPSIS
+        False when an ordinary path does not lead to this folder.
+    .DESCRIPTION
+        Windows drops a space or a dot from the end of a path. 'j.doe.' can
+        exist, made through a \\?\ path or by another system, but its path
+        leads to 'j.doe', whose permissions would be read and replaced instead.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][System.IO.DirectoryInfo]$Folder)
+
+    $path = [System.IO.Path]::Combine($script:Root, $Folder.Name)
+    return [System.IO.Path]::GetFileName([System.IO.Path]::GetFullPath($path)) -eq $Folder.Name
+}
+
 function Get-FolderPlan {
     <#
     .SYNOPSIS
@@ -1171,6 +1188,10 @@ function Get-FolderPlan {
     $path = [System.IO.Path]::Combine($script:Root, $Folder.Name)
     $account = $null
     try {
+        if (-not (Test-NameReachable -Folder $Folder)) {
+            return New-FolderVerdict -Path $path -Status 'warned' `
+                -Message "'$path' ends in a space or a dot, so it cannot be checked or protected. Rename or remove it through a path that starts with \\?\."
+        }
         # The ACL of a link is not the ACL of the folder behind it.
         if (Test-IsLink -Folder $Folder) {
             return New-FolderVerdict -Path $path -Status 'warned' `
@@ -1284,6 +1305,7 @@ function Approve-Folder {
         foreach ($n in $Name) {
             $folder = $children | Where-Object { $_.Name -eq $n }
             if (-not $folder) { throw "there is no folder '$n' in '$($script:Root)'." }
+            if (-not (Test-NameReachable -Folder $folder)) { throw "'$n' ends in a space or a dot." }
             if (Test-IsLink -Folder $folder) { throw "'$n' is a link." }
             if ($script:SharedFolders.ContainsKey($n)) { throw "'$n' is listed with -SharedFolder." }
             $account = Find-Account -Name "$($script:DomainName)\$($folder.Name)"

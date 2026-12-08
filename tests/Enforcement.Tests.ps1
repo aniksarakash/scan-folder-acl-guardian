@@ -301,6 +301,21 @@ Describe 'Links and hidden folders' {
         (Get-Summary).compliant | Should -BeFalse
     }
 
+    It 'warns about a name ending in "<_>", and leaves the folder without it alone' -ForEach ' ', '.' {
+        # An ordinary path to the odd one leads to its twin.
+        $f = New-TestFolder $script:MyLeaf -Allow $script:MySid, $script:Everyone
+        New-OddFolder "$($script:MyLeaf)$_"
+
+        foreach ($reason in 'startup', 'fallback') {
+            (Invoke-Sweep -Reason $reason).Counts['warned'] | Should -Be 1
+            Get-AllowSid $f | Should -Be (Join-Sid $script:MySid)
+        }
+        (Get-Summary).errors | Should -Be 0
+        (Get-Summary).compliant | Should -BeFalse
+        (Read-FolderState).Count | Should -Be 1
+        Approve-Folder -Name "$($script:MyLeaf)$_" | Should -Be 4
+    }
+
     It 'enforces a hidden folder' {
         $f = New-TestFolder 'hidden-drop' -Allow $script:MySid, $script:Everyone -Protected
         (Get-Item -LiteralPath $f).Attributes = 'Directory, Hidden'
