@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Removes the Scan Folder ACL Guardian scheduled task and, optionally, its files.

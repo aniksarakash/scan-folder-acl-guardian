@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Enforces per-user NTFS isolation on a shared scan-destination folder.
@@ -39,8 +40,9 @@
 
 .PARAMETER Domain
     Domain used to build DOMAIN\<foldername> when resolving folder names to
-    accounts. Defaults to the current computer's domain. Nothing is written
-    while accounts in it cannot be looked up.
+    accounts. Defaults to the domain you are signed in to, which is this
+    computer when you use a local account. Nothing is written while accounts in
+    it cannot be looked up.
 
 .PARAMETER ServiceAccount
     Zero or more accounts granted FullControl everywhere, typically the scan

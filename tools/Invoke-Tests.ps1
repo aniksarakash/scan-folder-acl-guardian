@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Runs the Pester suite exactly the way CI runs it.
@@ -85,5 +86,6 @@ Write-Output ("{0} passed, {1} failed, {2} skipped in {3:n2}s" -f
     $result.PassedCount, $result.FailedCount, $result.SkippedCount,
     $result.Duration.TotalSeconds)
 
-if ($result.FailedCount -gt 0) { exit 1 }
+# Not FailedCount: a test file that cannot be loaded has no failed tests.
+if ($result.Result -ne 'Passed') { exit 1 }
 exit 0

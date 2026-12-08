@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Installs Scan Folder ACL Guardian as a resident scheduled task.
@@ -516,6 +517,7 @@ function Install-GuardianTask {
         [Parameter(Mandatory)][string]$SourceScript,
         [Parameter(Mandatory)][string]$InstalledScript,
         [Parameter(Mandatory)][hashtable]$Definition,
+        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$RunAsSid,
         [Parameter()][AllowNull()][object]$Existing
     )
 
