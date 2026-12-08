@@ -42,7 +42,8 @@ run and list your shared folders with `-SharedFolder`.
 - `-RestoreInheritance` asks before it re-opens the folders. `-Force` skips the
   question.
 - An unexpected error ends with exit code `3`.
-- The default `-RootPath` is `C:\Scans`.
+- `-RootPath` has no default any more. Without it the guardian changes nothing
+  and exits with `4`.
 
 ### Fixed
 

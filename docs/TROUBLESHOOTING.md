@@ -11,7 +11,8 @@ in the log say what is wrong:
 
 | Message | What to do |
 | --- | --- |
-| `RootPath '...' does not exist` | Correct the path. Without `-RootPath` the script looks for `C:\Scans`. |
+| `Which folder should be protected?` | Pass `-RootPath`. It has no default. |
+| `RootPath '...' does not exist` | Correct the path. |
 | `RootPath '...' is a link` | Use the real path, which the message shows. |
 | `... is a drive root` / `... inside the protected system path` | Use a folder of its own. `-Force` overrides this, at your own risk. |
 | `Domain '...' does not resolve`, `Principal '...' does not resolve to a SID` | Check the name, `-Domain` and the server's trust with the domain. At startup the resident guardian keeps trying for about five minutes. |
