@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/aniksarakash/scan-folder-acl-guardian/actions/workflows/ci.yml"><img src="https://github.com/aniksarakash/scan-folder-acl-guardian/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE" alt="Windows PowerShell 5.1 and PowerShell 7">
-  <img src="https://img.shields.io/badge/tests-219%20Pester-3fb950" alt="219 Pester tests">
+  <img src="https://img.shields.io/badge/tests-229%20Pester-3fb950" alt="229 Pester tests">
   <img src="https://img.shields.io/badge/dependencies-none-64748b" alt="No dependencies">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT licence"></a>
 </p>
@@ -276,7 +276,7 @@ has the details.
 
 ## Testing
 
-219 Pester tests. The permission tests use real folders and real ACLs, because
+229 Pester tests. The permission tests use real folders and real ACLs, because
 the interesting bugs are in what Windows does with them. The Task Scheduler is
 mocked; a separate CI job installs and removes the real task on a throwaway
 runner.
