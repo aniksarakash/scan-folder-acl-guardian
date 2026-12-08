@@ -30,6 +30,23 @@ if [ "${#scan[@]}" -eq 0 ]; then
     exit 0
 fi
 
+# grep -I skips UTF-16 as binary, so those files are scanned as decoded copies.
+decoded=$(mktemp -d) || exit 1
+trap 'rm -rf "$decoded"' EXIT
+for i in "${!scan[@]}"; do
+    file="${scan[$i]}"
+    case "$(head -c 2 "$file" | od -An -tx1 | tr -d ' \n')" in
+        fffe|feff)
+            mkdir -p "$decoded/$(dirname "$file")"
+            if ! iconv -f UTF-16 -t UTF-8 "$file" > "$decoded/$file"; then
+                echo "Cannot decode $file."
+                exit 1
+            fi
+            scan[$i]="$decoded/$file"
+            ;;
+    esac
+done
+
 check() {
     local label="$1" pattern="$2"
     local hits
