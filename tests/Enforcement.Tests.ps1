@@ -576,6 +576,29 @@ Describe 'When account lookups cannot be trusted' {
                 Get-AllowSid $script:folders[$i] | Should -Be (Join-Sid)
             }
         }
+
+        It 'does not count folders that are already locked when the service accounts change' {
+            # Listed as shared, the sixth is not a known user. That leaves five.
+            $listed = @{ SharedFolders = @{ user6 = $null } }
+            Use-Scenario $listed
+            foreach ($n in $script:names[0..2]) {
+                $script:rids[$n] += 100
+                Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 2
+            }
+
+            foreach ($service in @('S-1-5-19'), @()) {
+                Use-Scenario ($listed + @{ ServiceSid = $service })
+                $s = Invoke-Sweep -Reason 'startup'
+                $s.Aborted | Should -BeFalse
+                $s.Counts['warned'] | Should -Be 3
+                foreach ($f in $script:folders[0..2]) { Get-AllowSid $f | Should -Be (Join-Sid $service) }
+                foreach ($i in 3, 4) {
+                    $user = "$($script:GuestSid.AccountDomainSid)-$($script:rids[$script:names[$i]])"
+                    Get-AllowSid $script:folders[$i] | Should -Be (Join-Sid ($service + $user))
+                }
+                (Invoke-Sweep -Reason 'fallback').Counts['unchanged'] | Should -Be 3
+            }
+        }
     }
 
     It 'finds no problem with <_>, and one with an empty domain' -ForEach @($env:COMPUTERNAME, 'BUILTIN') {

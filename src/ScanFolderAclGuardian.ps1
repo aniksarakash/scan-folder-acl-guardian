@@ -971,6 +971,9 @@ function New-FolderVerdict {
         # which. $null when that was not asked: a link, or a listed shared
         # folder.
         Record = $null; Resolved = $null; Sid = $null
+        # The name belongs to another SID than the recorded one, and one of the
+        # two still has an entry on the folder.
+        Reassigned = $false
     }
 }
 
@@ -1095,7 +1098,8 @@ function Get-FolderVerdict {
                 -Message "$why Locked to administrators until somebody runs -ApproveFolder '$name'." `
                 -DryMessage "would lock '$Path' to administrators only. $why"
             if (-not (Test-FolderCompliant -Acl $Acl -DesiredAces $adminOnly)) { $verdict.DesiredAces = $adminOnly }
-            if (-not $Record) { $verdict.Record = New-FolderRecord -Path $Path }
+            if ($Record) { $verdict.Reassigned = [bool]($grants | Where-Object { $_.IdentityReference.Value -in $Record.sid, $Account.Sid.Value }) }
+            else { $verdict.Record = New-FolderRecord -Path $Path }
             return $verdict
         }
 
@@ -1379,7 +1383,9 @@ function Get-LookupProblem {
 
         Leavers and reused names pile up over the years. So a name that had
         already stopped resolving at the last sweep does not count, and neither
-        does a folder that is already locked because its name was reused.
+        does a folder that is already locked because its name was reused. Such
+        a folder may still need a write, for example for a new service account,
+        so what counts is whether one of the two accounts has an entry on it.
     #>
     [CmdletBinding()]
     [OutputType([string])]
@@ -1403,7 +1409,7 @@ function Get-LookupProblem {
         if (-not $record -or -not $record.sid -or $record.missing) { continue }
         if (-not $plan.Resolved) { $lost++ }
         elseif ($plan.Sid -eq $record.sid) { $same++ }
-        elseif ($plan.DesiredAces) { $changed++ }
+        elseif ($plan.Reassigned) { $changed++ }
     }
     $known = $same + $changed + $lost
     if ($known -ge 5 -and ($changed + $lost) * 2 -gt $known) {
