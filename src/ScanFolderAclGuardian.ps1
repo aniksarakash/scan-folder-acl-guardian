@@ -801,6 +801,41 @@ function Test-AclMatchesDesired {
     return $true
 }
 
+function Test-OwnerTrusted {
+    <#
+    .SYNOPSIS
+        True when a folder's owner is an administrator or a service account.
+    .DESCRIPTION
+        An owner can always change the permissions, whatever the ACEs say.
+        Somebody who created j.doe's folder while the root was still open could
+        keep adding themselves back.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][AllowNull()][System.Security.Principal.SecurityIdentifier]$Owner,
+        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier[]]$TrustedSids
+    )
+    return $null -ne $Owner -and $Owner -in $TrustedSids
+}
+
+function Test-FolderCompliant {
+    <#
+    .SYNOPSIS
+        True when nothing has to be written: the ACL is as desired and so is
+        the owner. The owner only counts when this process could change it.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][System.Security.AccessControl.DirectorySecurity]$Acl,
+        [Parameter(Mandatory)][object[]]$DesiredAces
+    )
+    if (-not (Test-AclMatchesDesired -Acl $Acl -DesiredAces $DesiredAces)) { return $false }
+    return -not $script:CanSetOwner -or
+        (Test-OwnerTrusted -Owner $Acl.GetOwner([System.Security.Principal.SecurityIdentifier]) -TrustedSids $script:AdminSids)
+}
+
 function Set-DirectoryAcl {
     <#
     .SYNOPSIS
@@ -814,7 +849,7 @@ function Set-DirectoryAcl {
         exact steady state the guardian spends its life in.
 
         The .NET call writes only the sections the object marks as modified,
-        which for our objects is the DACL alone.
+        which for our objects is the DACL or the owner, never the SACL.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -837,10 +872,12 @@ function Set-ManagedAcl {
     <#
     .SYNOPSIS
         Writes the desired ACL: inheritance off, existing ACEs removed, desired
-        ACEs applied. Honours -WhatIf.
+        ACEs applied. Gives the folder to Administrators when its owner is not
+        trusted and this process can. Honours -WhatIf.
     .DESCRIPTION
         Starts from an empty descriptor instead of editing the current one,
         because .NET refuses to edit an ACL whose entries are out of order.
+        The owner comes second: the new ACL is what allows changing it.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([bool])]
@@ -859,6 +896,16 @@ function Set-ManagedAcl {
     # Set-DirectoryAcl, not Set-Acl: see that function for why writing the
     # whole descriptor breaks re-enforcement on folders we already protected.
     Set-DirectoryAcl -Path $Path -Acl $acl
+
+    if ($script:CanSetOwner) {
+        $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier])
+        if (-not (Test-OwnerTrusted -Owner $owner -TrustedSids $script:AdminSids)) {
+            $acl = New-Object System.Security.AccessControl.DirectorySecurity
+            $acl.SetOwner([System.Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+            Set-DirectoryAcl -Path $Path -Acl $acl
+            Write-GuardianLog "Owner of '$Path' changed from $owner to Administrators."
+        }
+    }
     return $true
 }
 
@@ -978,7 +1025,7 @@ function Get-FolderVerdict {
     if ($script:SharedFolders.ContainsKey($name)) {
         $group = $script:SharedFolders[$name]
         $desired = Get-DesiredAceSet -UserSid $group -UserRightsValue 'Modify' -FullControlSids $script:AdminSids
-        if (Test-AclMatchesDesired -Acl $Acl -DesiredAces $desired) { return New-FolderVerdict -Path $Path -Status 'unchanged' }
+        if (Test-FolderCompliant -Acl $Acl -DesiredAces $desired) { return New-FolderVerdict -Path $Path -Status 'unchanged' }
         $who = if ($group) { "$((Find-Account -Sid $group).Name) (Modify) + administrators" } else { 'administrators only' }
         return New-FolderVerdict -Path $Path -Status 'fixed' -DesiredAces $desired `
             -Message "Set shared folder '$Path' to $who." -DryMessage "would set shared folder '$Path' to $who."
@@ -1004,7 +1051,7 @@ function Get-FolderVerdict {
             $verdict = New-FolderVerdict -Path $Path -Status 'warned' `
                 -Message "$why Locked to administrators until somebody runs -ApproveFolder '$name'." `
                 -DryMessage "would lock '$Path' to administrators only. $why"
-            if (-not (Test-AclMatchesDesired -Acl $Acl -DesiredAces $adminOnly)) { $verdict.DesiredAces = $adminOnly }
+            if (-not (Test-FolderCompliant -Acl $Acl -DesiredAces $adminOnly)) { $verdict.DesiredAces = $adminOnly }
             if (-not $Record) { $verdict.Record = New-FolderRecord -Path $Path }
             return $verdict
         }
@@ -1013,7 +1060,7 @@ function Get-FolderVerdict {
         # The idempotence gate: skip silently when already correct. Without it
         # the log fills with thousands of no-op lines every sweep and real
         # events become invisible.
-        if (Test-AclMatchesDesired -Acl $Acl -DesiredAces $desired) {
+        if (Test-FolderCompliant -Acl $Acl -DesiredAces $desired) {
             $verdict = New-FolderVerdict -Path $Path -Status 'unchanged'
         }
         else {
@@ -1362,7 +1409,7 @@ function Invoke-Sweep {
     # this script can find, not the quietest. -Force includes hidden folders.
     try {
         $rootAces = Get-DesiredAceSet -FullControlSids $script:AdminSids -ListOnlySid $script:BrowseSid
-        $rootWillChange = -not (Test-AclMatchesDesired -Acl (Get-Acl -LiteralPath $script:Root) -DesiredAces $rootAces)
+        $rootWillChange = -not (Test-FolderCompliant -Acl (Get-Acl -LiteralPath $script:Root) -DesiredAces $rootAces)
         $children = @(Get-ChildItem -LiteralPath $script:Root -Directory -Force -ErrorAction Stop)
     }
     catch {
@@ -1444,6 +1491,7 @@ function Write-JsonSummary {
             dryRun          = [bool]$script:IsDryRun
             rootFailed      = [bool]$Summary.RootFailed
             aborted         = [bool]$Summary.Aborted
+            ownerChecked    = [bool]$script:CanSetOwner
             compliant       = (-not $Summary.RootFailed -and -not $Summary.Aborted -and $Summary.Counts['fixed'] -eq 0 -and $Summary.Counts['warned'] -eq 0 -and $Summary.Counts['error'] -eq 0)
         }
         $payload | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $script:JsonPath -Encoding UTF8
@@ -1721,6 +1769,8 @@ function Invoke-Main {
     $script:MaxLogSize = $MaxLogSizeMB
     $script:LogRetention = $LogRetentionCount
     $script:JsonPath = $JsonSummaryPath
+    $script:CanSetOwner = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [System.Security.Principal.WindowsBuiltInRole]::Administrator)
 
     $base = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
     $script:LogPath = if ($LogFile) { $LogFile } else { Join-Path (Join-Path $base 'Logs') 'ScanFolderACL.log' }
@@ -1758,6 +1808,9 @@ function Invoke-Main {
         foreach ($p in $pre.Problems) { Write-GuardianLog -Level 'ERROR' -Message $p }
         Write-GuardianLog -Level 'ERROR' -Message 'Preflight failed. Nothing was changed.'
         return $EXIT_PREFLIGHT
+    }
+    if (-not $script:CanSetOwner) {
+        Write-GuardianLog -Level 'WARN' -Message 'Not running elevated, so folder owners are neither checked nor changed. An owner can always change the permissions of a folder.'
     }
     $script:AdminSids = $SYSTEM_SIDS + @($script:ServicePrincipals | ForEach-Object { Get-RequiredSid $_ })
     $script:BrowseSid = if ($script:BrowsePrincipal) { Get-RequiredSid $script:BrowsePrincipal } else { $null }

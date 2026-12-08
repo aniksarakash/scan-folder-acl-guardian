@@ -109,4 +109,5 @@ function Set-GuardianContext {
     $script:AdminSids = [System.Security.Principal.SecurityIdentifier[]]@('S-1-5-18', 'S-1-5-32-544') + $ServiceSid
     $script:BrowseSid = $BrowseSid
     $script:SharedFolders = $SharedFolders
+    $script:CanSetOwner = $false
 }

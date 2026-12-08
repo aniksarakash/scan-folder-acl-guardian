@@ -7,6 +7,11 @@
     listings are ever mocked, to force failures a test machine cannot stage.
 #>
 
+BeforeDiscovery {
+    $script:elevated = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 BeforeAll {
     . (Join-Path (Split-Path $PSScriptRoot -Parent) 'src\ScanFolderAclGuardian.ps1') -DotSourceOnly
     . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
@@ -68,6 +73,22 @@ Describe 'Who a folder is opened to' {
         $mine = (Get-Acl -LiteralPath $f).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
             Where-Object IdentityReference -EQ $script:MySid
         $mine.FileSystemRights.ToString() | Should -Be 'Modify, Synchronize'
+    }
+
+    It 'takes a folder back from an owner who is not an administrator' -Skip:(-not $script:elevated) {
+        $f = New-TestFolder $script:MyLeaf
+        Invoke-Sweep -Reason 'startup' | Out-Null
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetOwner($script:MySid)
+        Set-DirectoryAcl -Path $f -Acl $acl
+        $script:CanSetOwner = $true
+
+        Invoke-Sweep -Reason 'fallback' | Out-Null
+
+        (Get-Acl -LiteralPath $f).GetOwner([System.Security.Principal.SecurityIdentifier]).Value | Should -Be 'S-1-5-32-544'
+        (Invoke-Sweep -Reason 'fallback').Counts['fixed'] | Should -Be 0
+        (Get-Summary).compliant | Should -BeTrue
+        (Get-Summary).ownerChecked | Should -BeTrue
     }
 
     It 'counts a failed lookup as an error, not as "not an account"' {

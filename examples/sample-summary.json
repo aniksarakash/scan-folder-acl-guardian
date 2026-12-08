@@ -12,5 +12,6 @@
   "dryRun": false,
   "rootFailed": false,
   "aborted": false,
+  "ownerChecked": true,
   "compliant": true
 }

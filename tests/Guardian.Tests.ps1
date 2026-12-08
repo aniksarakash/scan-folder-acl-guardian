@@ -231,6 +231,29 @@ Describe 'Test-AclMatchesDesired' {
     }
 }
 
+Describe 'Folder owner' {
+    It 'trusts administrators, SYSTEM and service accounts, and nobody else' {
+        $trusted = $SYSTEM_SIDS + $script:GuestSid
+        foreach ($sid in $trusted) { Test-OwnerTrusted -Owner $sid -TrustedSids $trusted | Should -BeTrue }
+        foreach ($sid in $script:MySid, $script:DeadSid, $null) { Test-OwnerTrusted -Owner $sid -TrustedSids $trusted | Should -BeFalse }
+    }
+
+    It 'makes a correct ACL non-compliant, but only when the process could fix it' {
+        Set-GuardianContext -Root 'D:\Scans'
+        $desired = Get-DesiredAceSet -FullControlSids $SYSTEM_SIDS
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($ace in $desired) { $acl.AddAccessRule((New-AccessRule -Sid $ace.Sid -Rights $ace.Rights)) }
+        $acl.SetOwner($script:MySid)
+
+        Test-FolderCompliant -Acl $acl -DesiredAces $desired | Should -BeTrue
+        $script:CanSetOwner = $true
+        Test-FolderCompliant -Acl $acl -DesiredAces $desired | Should -BeFalse
+        $acl.SetOwner($SYSTEM_SIDS[1])
+        Test-FolderCompliant -Acl $acl -DesiredAces $desired | Should -BeTrue
+    }
+}
+
 Describe 'Set-ManagedAcl' {
     BeforeEach {
         $script:root = New-TestRoot
