@@ -20,7 +20,8 @@
 
     The first install leaves the task disabled, so that nothing is enforced
     before you say so. Pass -StartNow to start at once. Installing again over
-    an enabled task starts the new version.
+    an enabled task starts the new version. A disabled task stays disabled
+    unless you pass -StartNow.
 
     An account with a password needs the 'Log on as a batch job' right. The
     script checks for that and tells you how to grant it.

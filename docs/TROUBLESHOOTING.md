@@ -74,8 +74,8 @@ the user folders, not their contents. See
 ## New folders are not handled within seconds
 
 1. **Is the task running?** `(Get-ScheduledTask ScanFolderAclGuardian).State`
-   should say `Running`. After a first install without `-StartNow` it is
-   `Disabled`.
+   should say `Running`. After an install without `-StartNow` it is `Disabled`
+   if it was disabled before or did not exist.
 2. **Is the root on this server?** `FileSystemWatcher` is not reliable over the
    network. Run the guardian on the server that owns the volume.
 3. **Does the log mention a watcher error or `cannot watch`?** Then folders are

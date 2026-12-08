@@ -290,12 +290,23 @@ $names.Count     # should be close to your number of users
 ```
 
 Use the new domain here. From then on only the new accounts can open the
-folders. One name that is not an account in the new domain stops the whole run;
+folders. The approvals are saved before the first folder is changed, so if the
+run is interrupted, the next sweep does the rest. One name that is not an account in the new domain stops the whole run;
 leave it out and try again. If the migration tool has already replaced the old
 SIDs on the folders, `$names` comes out too short. Make the list by hand then,
 without the quarantined folders.
 
-Enable the task again, or run the installer again if `-Domain` has changed.
+The task is still disabled, so nothing is enforced until you start it again. If
+`-Domain` has not changed:
+
+```powershell
+Enable-ScheduledTask -TaskName 'ScanFolderAclGuardian'
+Start-ScheduledTask  -TaskName 'ScanFolderAclGuardian'
+```
+
+If it has changed, run the installer instead, with all the settings, the new
+`-Domain` and **`-StartNow`**. Without `-StartNow` it leaves a disabled task
+disabled.
 
 ### Quarantined folders
 
@@ -348,7 +359,8 @@ Restore it from a backup, or delete it to start again as above.
 ### Change a setting
 
 Run the installer again with **all** the settings, not only the new one. It
-replaces the task, and starts it if the old one was enabled.
+replaces the task, and starts it if the old one was enabled. A disabled task
+stays disabled unless you add `-StartNow`.
 
 `-SweepIntervalSeconds`, `-MaxLogSizeMB`, `-LogRetentionCount`,
 `-SettleDelaySeconds` and `-UserRights` are settings of the script, and the
@@ -388,7 +400,9 @@ Disable-ScheduledTask -TaskName 'ScanFolderAclGuardian'
 Stop-ScheduledTask    -TaskName 'ScanFolderAclGuardian'
 ```
 
-Disable first, or the five-minute trigger can start it again.
+Disable first, or the five-minute trigger can start it again. To go on later,
+use `Enable-ScheduledTask` and then `Start-ScheduledTask`, or run the installer
+with all the settings and `-StartNow`.
 
 **Remove the guardian.** This also changes **no permissions**. The folders stay
 locked, and new folders can be opened only by administrators and the service
