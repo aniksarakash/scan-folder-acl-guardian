@@ -16,8 +16,8 @@ Describe 'Resident loop' {
         Set-GuardianContext -Root $script:root
         $script:loop = @{
             Path = $script:root; IntervalSeconds = 600; SettleSeconds = 1
-            Watcher = $null; WatchFailed = $false; SweepReason = ''
-            SinceSweep = [System.Diagnostics.Stopwatch]::StartNew()
+            Watcher = $null; WatchFailed = $false; WatchErrors = 0; RetrySeconds = 0; SinceWatch = [System.Diagnostics.Stopwatch]::StartNew()
+            SweepReason = ''; SinceSweep = [System.Diagnostics.Stopwatch]::StartNew()
         }
         Mock Invoke-Sweep { [PSCustomObject]@{ RootFailed = $false; Aborted = $false } }
         Mock Set-UserFolderAcl { 'fixed' }
@@ -87,6 +87,23 @@ Describe 'Resident loop' {
         New-TestFolder 'later' | Out-Null
         Invoke-WatchCycle -Loop $script:loop
         Should -Invoke Set-UserFolderAcl -Times 1 -Exactly
+    }
+
+    It 'does not sweep non-stop when every new watcher fails at once' {
+        $script:loop.SettleSeconds = 0
+        $script:connect = ${function:New-FolderWatcher}
+        Mock New-FolderWatcher {
+            & $script:connect -Path $Path
+            New-Event -SourceIdentifier 'SFAG.Error' | Out-Null
+        }
+        Mock Wait-Event { $true }
+
+        1..40 | ForEach-Object { Invoke-WatchCycle -Loop $script:loop }
+
+        # The first error gets a new watcher at once, the second has to wait.
+        Should -Invoke New-FolderWatcher -Times 2 -Exactly
+        Should -Invoke Invoke-Sweep -Times 3 -Exactly
+        $script:loop.RetrySeconds | Should -Be 30
     }
 
     It 'keeps sweeping while the watcher cannot be rebuilt, and sweeps again once it is' {

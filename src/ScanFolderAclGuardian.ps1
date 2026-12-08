@@ -1889,6 +1889,7 @@ function Connect-FolderWatcher {
     try {
         $Loop.Watcher = New-FolderWatcher -Path $Loop.Path
         $Loop.WatchFailed = $false
+        $Loop.SinceWatch.Restart()
         Write-GuardianLog ("Watcher active on '{0}'. Real-time enforcement on; fallback sweep every {1}s (silent unless something changes)." -f $Loop.Path, $Loop.IntervalSeconds)
     }
     catch {
@@ -1944,7 +1945,7 @@ function Invoke-WatchCycle {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Loop)
 
-    if (-not $Loop.Watcher) {
+    if (-not $Loop.Watcher -and $Loop.SinceWatch.Elapsed.TotalSeconds -ge $Loop.RetrySeconds) {
         Connect-FolderWatcher -Loop $Loop
         # Folders may have appeared while nobody was watching.
         if ($Loop.Watcher) { $Loop.SweepReason = 'watcher recovery' }
@@ -1966,9 +1967,18 @@ function Invoke-WatchCycle {
     $batch = Receive-FolderEvent
 
     if ($batch.Failed) {
-        Write-GuardianLog -Level 'WARN' -Message 'FileSystemWatcher reported an error (likely internal buffer overflow). Events may have been dropped; starting a new watcher and running an immediate sweep.'
+        # Some network file systems accept a watcher and then fail it at once.
+        # Every new watcher means a sweep, so the first error gets one right
+        # away, and errors that keep coming wait longer and longer. A watcher
+        # that lasted a whole interval starts the count again.
+        if ($Loop.SinceWatch.Elapsed.TotalSeconds -ge $Loop.IntervalSeconds) { $Loop.WatchErrors = 0 }
+        $Loop.RetrySeconds = if ($Loop.WatchErrors -eq 0) { 0 } else { [math]::Min($Loop.IntervalSeconds, 30 * [math]::Pow(2, $Loop.WatchErrors - 1)) }
+        $Loop.WatchErrors++
+        $next = if ($Loop.RetrySeconds) { "running an immediate sweep, and starting a new watcher in $($Loop.RetrySeconds)s" } else { 'starting a new watcher and running an immediate sweep' }
+        Write-GuardianLog -Level 'WARN' -Message "FileSystemWatcher reported an error (likely internal buffer overflow). Events may have been dropped; $next."
         Remove-FolderWatcher -Watcher $Loop.Watcher
         $Loop.Watcher = $null
+        $Loop.SinceWatch.Restart()
         $Loop.SweepReason = 'watcher recovery'
         return
     }
@@ -2003,6 +2013,9 @@ function Initialize-WatchLoop {
     $loop = @{
         Path = $Path; IntervalSeconds = $IntervalSeconds; SettleSeconds = $SettleSeconds
         Watcher = $null; WatchFailed = $false; SweepReason = ''; SinceSweep = $null
+        # Errors since a watcher last kept working, how long to wait before the
+        # next one, and the time since the last one was started or failed.
+        WatchErrors = 0; RetrySeconds = 0; SinceWatch = [System.Diagnostics.Stopwatch]::StartNew()
     }
     Connect-FolderWatcher -Loop $loop
     $summary = Invoke-Sweep -Reason 'startup'
