@@ -563,6 +563,26 @@ Describe 'When account lookups cannot be trusted' {
             Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 0
         }
 
+        It 'approves many folders without reading the state file for each' {
+            foreach ($n in $script:names[0..3]) { $script:rids[$n] += 100 }
+            $script:readState = ${function:Read-FolderState}
+            Mock Read-FolderState { & $script:readState }
+
+            Approve-Folder -Name ($script:names[0..2] + 'USER4') | Should -Be 1
+
+            # Once to change it, and once for all the folders.
+            Should -Invoke Read-FolderState -Times 2 -Exactly
+            foreach ($i in 0..3) { Get-AllowSid $script:folders[$i] | Should -Be (Join-Sid "$($script:GuestSid.AccountDomainSid)-$($script:rids[$script:names[$i]])") }
+            (Invoke-Sweep -Reason 'fallback').Counts['unchanged'] | Should -Be 6
+        }
+
+        It 'approves nothing when two folders differ only in case' {
+            Mock Get-ChildItem { [System.IO.DirectoryInfo[]]@("$($script:root)\user1", "$($script:root)\USER1", "$($script:root)\user2") }
+            Mock Update-FolderState { }
+            Approve-Folder -Name 'user2', 'user1' | Should -Be 4
+            Should -Invoke Update-FolderState -Times 0 -Exactly
+        }
+
         It 'adds names that changed and names that vanished together' {
             foreach ($n in $script:names[0..1]) { $script:rids[$n] += 100 }
             Mock Find-Account { New-Object ScanFolderGuardian.Account -Property @{ Error = 1332 } } -ParameterFilter { $Name -match '\\user[34]$' }

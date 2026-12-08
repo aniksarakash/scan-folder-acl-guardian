@@ -1280,12 +1280,17 @@ function Set-UserFolderAcl {
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([string])]
-    param([Parameter(Mandatory)][string]$FolderPath)
+    param(
+        [Parameter(Mandatory)][string]$FolderPath,
+        # What Read-FolderState returned a moment ago. Read here when not given.
+        [Parameter()][AllowNull()][hashtable]$State
+    )
 
     try {
         $folder = Get-Item -LiteralPath $FolderPath -Force
         if (Test-IgnoredFolder -Folder $folder) { return 'skipped' }
-        $plan = Get-FolderPlan -Folder $folder -State (Read-FolderState)
+        if ($null -eq $State) { $State = Read-FolderState }
+        $plan = Get-FolderPlan -Folder $folder -State $State
         if ($plan.Record) {
             Update-FolderState { param($state) if (-not $state.ContainsKey($plan.Path)) { $state[$plan.Path] = $plan.Record } }
         }
@@ -1303,26 +1308,37 @@ function Approve-Folder {
         Records that a folder belongs to the account that has its name now, and
         enforces it. Returns the exit code.
     .DESCRIPTION
-        All or nothing: one wrong name and no folder is approved.
+        All or nothing: one wrong name and no folder is approved. The approvals
+        are saved before the first folder is changed, so if this is interrupted,
+        the next sweep does the rest.
+
+        After a domain migration there can be thousands of names. So the folders
+        are looked up in a table, and the state file is read once for all.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([int])]
     param([Parameter(Mandatory)][string[]]$Name)
 
     $counts = @{ unchanged = 0; fixed = 0; skipped = 0; warned = 0; error = 0 }
-    $records = @()
     try {
-        $children = @(Get-ChildItem -LiteralPath $script:Root -Directory -Force -ErrorAction Stop)
-        foreach ($n in $Name) {
-            $folder = $children | Where-Object { $_.Name -eq $n }
-            if (-not $folder) { throw "there is no folder '$n' in '$($script:Root)'." }
-            if (-not (Test-NameReachable -Folder $folder)) { throw "'$n' ends in a space or a dot." }
-            if (Test-IsLink -Folder $folder) { throw "'$n' is a link." }
-            if ($script:SharedFolders.ContainsKey($n)) { throw "'$n' is listed with -SharedFolder." }
-            $account = Find-Account -Name "$($script:DomainName)\$($folder.Name)"
-            if (-not $account.IsUser) { throw "'$($script:DomainName)\$n' is not a user account (Windows error $($account.Error))." }
-            $records += New-FolderRecord -Path ([System.IO.Path]::Combine($script:Root, $folder.Name)) -Sid $account.Sid
+        # $null for names that differ only in case, which some volumes allow.
+        $children = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($child in Get-ChildItem -LiteralPath $script:Root -Directory -Force -ErrorAction Stop) {
+            $children[$child.Name] = if ($children.ContainsKey($child.Name)) { $null } else { $child }
         }
+        $records = @(
+            foreach ($n in $Name) {
+                if (-not $children.ContainsKey($n)) { throw "there is no folder '$n' in '$($script:Root)'." }
+                $folder = $children[$n]
+                if (-not $folder) { throw "there is more than one folder '$n' in '$($script:Root)'." }
+                if (-not (Test-NameReachable -Folder $folder)) { throw "'$n' ends in a space or a dot." }
+                if (Test-IsLink -Folder $folder) { throw "'$n' is a link." }
+                if ($script:SharedFolders.ContainsKey($n)) { throw "'$n' is listed with -SharedFolder." }
+                $account = Find-Account -Name "$($script:DomainName)\$($folder.Name)"
+                if (-not $account.IsUser) { throw "'$($script:DomainName)\$n' is not a user account (Windows error $($account.Error))." }
+                New-FolderRecord -Path ([System.IO.Path]::Combine($script:Root, $folder.Name)) -Sid $account.Sid
+            }
+        )
         Update-FolderState { param($state) foreach ($r in $records) { $state[$r.path] = $r } }
     }
     catch {
@@ -1332,9 +1348,12 @@ function Approve-Folder {
 
     foreach ($r in $records) {
         $what = "'$($r.path)' for $($script:DomainName)\$([System.IO.Path]::GetFileName($r.path)) ($($r.sid))."
-        if ($script:IsDryRun) { Write-GuardianLog -Level 'DRY-RUN' -Message "would approve $what"; continue }
-        Write-GuardianLog "Approved $what"
-        $counts[(Set-UserFolderAcl -FolderPath $r.path)]++
+        if ($script:IsDryRun) { Write-GuardianLog -Level 'DRY-RUN' -Message "would approve $what" }
+        else { Write-GuardianLog "Approved $what" }
+    }
+    if (-not $script:IsDryRun) {
+        $state = Read-FolderState
+        foreach ($r in $records) { $counts[(Set-UserFolderAcl -FolderPath $r.path -State $state)]++ }
     }
     return Get-ExitCode -Summary ([PSCustomObject]@{ Counts = $counts; RootFailed = $false; Aborted = $false })
 }
