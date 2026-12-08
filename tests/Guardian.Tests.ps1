@@ -620,6 +620,8 @@ Describe 'Test-Preflight' {
         $r = Test-Preflight -Path $script:root -Principals @("NOSUCH\ghost-$([guid]::NewGuid().ToString('N'))")
         $r.Passed | Should -BeFalse
         $r.Problems -join ' ' | Should -Match 'does not resolve'
+        $r.OnlyNames | Should -BeFalse -Because 'the temp root is refused as well'
+        (Test-Preflight -Path $script:root -Principals 'NOSUCH\ghost' -SkipSafetyGuard).OnlyNames | Should -BeTrue
     }
 
     It 'refuses a dangerous root, and accepts it when the guard is skipped' {
@@ -628,6 +630,35 @@ Describe 'Test-Preflight' {
         # asserts the safety guard itself is what was bypassed.
         (Test-Preflight -Path 'C:\Windows' -SkipSafetyGuard).Problems |
             Where-Object { $_ -match 'protected system path' } | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Wait-Preflight' {
+    BeforeEach {
+        $script:LogPath = ''
+        $script:answers = [System.Collections.Queue]::new()
+        Mock Start-Sleep { }
+        Mock Test-Preflight { $script:answers.Dequeue() }
+        $script:noNames = [PSCustomObject]@{ Passed = $false; OnlyNames = $true; Problems = @('no domain controller') }
+    }
+
+    It 'tries again while only names are the problem' {
+        $script:noNames, $script:noNames, [PSCustomObject]@{ Passed = $true; OnlyNames = $false } |
+            ForEach-Object { $script:answers.Enqueue($_) }
+        (Wait-Preflight -Check @{ Path = 'x' } -Attempts 10).Passed | Should -BeTrue
+        Should -Invoke Start-Sleep -Times 2 -Exactly
+    }
+
+    It 'gives up after the last attempt' {
+        1..3 | ForEach-Object { $script:answers.Enqueue($script:noNames) }
+        (Wait-Preflight -Check @{ Path = 'x' } -Attempts 3).Passed | Should -BeFalse
+        Should -Invoke Test-Preflight -Times 3 -Exactly
+    }
+
+    It 'does not wait for any other problem' {
+        $script:answers.Enqueue([PSCustomObject]@{ Passed = $false; OnlyNames = $false })
+        (Wait-Preflight -Check @{ Path = 'x' } -Attempts 10).Passed | Should -BeFalse
+        Should -Invoke Start-Sleep -Times 0 -Exactly
     }
 }
 

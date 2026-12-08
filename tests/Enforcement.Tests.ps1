@@ -558,6 +558,7 @@ Describe 'The script as a process' {
         @{ label = 'a wrong domain'; with = '-Domain', 'NOSUCHDOMAIN' }
         @{ label = 'an unknown shared folder group'; with = '-SharedFolder', 'dept=NOSUCH\ghosts' }
         @{ label = 'a folder listed twice'; with = '-SharedFolder', 'a|a' }
+        @{ label = 'an approval without a name'; with = '-ApproveFolder', '|' }
     ) {
         $f = New-TestFolder $script:MyLeaf
         $fixed = '-RootPath', $script:root, '-SweepOnly', '-StateFile', $script:StatePath, '-LogFile', $script:logFile, '-Force'

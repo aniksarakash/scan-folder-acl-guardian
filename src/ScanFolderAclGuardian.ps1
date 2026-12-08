@@ -30,14 +30,17 @@
         SYSTEM                  FullControl
         BUILTIN\Administrators  FullControl
         <service account(s)>    FullControl   (optional)
-        <DOMAIN>\<foldername>   Modify        (only when it resolves in AD)
+        <DOMAIN>\<foldername>   Modify        (only when it is a user account)
+    The owner is Administrators, SYSTEM or a service account, when the process
+    runs elevated and so can change it.
 
 .PARAMETER RootPath
     The common scan folder whose immediate subfolders are enforced.
 
 .PARAMETER Domain
-    NetBIOS domain used to build DOMAIN\<foldername> when resolving folder names
-    to accounts. Defaults to the current computer's domain.
+    Domain used to build DOMAIN\<foldername> when resolving folder names to
+    accounts. Defaults to the current computer's domain. Nothing is written
+    while accounts in it cannot be looked up.
 
 .PARAMETER ServiceAccount
     Zero or more accounts granted FullControl everywhere, typically the scan
@@ -131,7 +134,9 @@
         1  changes applied
         2  warnings raised, review needed
         3  errors during enforcement
-        4  preflight failed, nothing was changed
+        4  preflight failed, accounts could not be looked up, or the state file
+           is damaged: nothing was changed. Also when the root itself could
+           not be read or protected
 
 .NOTES
     Author : Anik Sarker Akash
@@ -1625,6 +1630,7 @@ function Test-Preflight {
     )
 
     $problems = @()
+    $nameProblems = @()
     $warnings = @()
 
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -1644,12 +1650,12 @@ function Test-Preflight {
     }
 
     $domainProblem = Get-DomainProblem -DomainName $DomainName
-    if ($domainProblem) { $problems += "$domainProblem Check -Domain and this machine's trust with the domain." }
+    if ($domainProblem) { $nameProblems += "$domainProblem Check -Domain and this machine's trust with the domain." }
 
     foreach ($p in $Principals) {
         if ([string]::IsNullOrWhiteSpace($p)) { continue }
         if (-not (Resolve-Sid -AccountName $p)) {
-            $problems += "Principal '$p' does not resolve to a SID. Check the name, the domain, and this machine's trust with the domain."
+            $nameProblems += "Principal '$p' does not resolve to a SID. Check the name, the domain, and this machine's trust with the domain."
         }
     }
 
@@ -1657,7 +1663,7 @@ function Test-Preflight {
         if ([string]::IsNullOrWhiteSpace($g)) { continue }
         $account = Find-Account -Name $g
         if ($account.Error -ne 0) {
-            $problems += "-SharedFolder group '$g' does not resolve to a SID. Check the name, the domain, and this machine's trust with the domain."
+            $nameProblems += "-SharedFolder group '$g' does not resolve to a SID. Check the name, the domain, and this machine's trust with the domain."
         }
         elseif (-not $account.IsGroup) {
             $problems += "-SharedFolder group '$g' is not a group."
@@ -1722,9 +1728,34 @@ function Test-Preflight {
     }
 
     return [PSCustomObject]@{
-        Passed   = ($problems.Count -eq 0)
-        Problems = $problems
-        Warnings = $warnings
+        Passed    = ($problems.Count -eq 0 -and $nameProblems.Count -eq 0)
+        Problems  = $problems + $nameProblems
+        # Nothing wrong but names that do not resolve, which may pass by itself.
+        OnlyNames = ($problems.Count -eq 0 -and $nameProblems.Count -gt 0)
+        Warnings  = $warnings
+    }
+}
+
+function Wait-Preflight {
+    <#
+    .SYNOPSIS
+        Runs the preflight, and again while names do not resolve.
+    .DESCRIPTION
+        After a reboot the file server can be up before a domain controller
+        answers. Any other problem needs a person, so it is returned at once.
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)][hashtable]$Check,
+        [Parameter(Mandatory)][int]$Attempts
+    )
+
+    for ($i = 1; ; $i++) {
+        $result = Test-Preflight @Check
+        if (-not $result.OnlyNames -or $i -ge $Attempts) { return $result }
+        Write-GuardianLog -Level 'WARN' -Message "$($result.Problems[0]) Trying again in 30s ($i of $Attempts)."
+        Start-Sleep -Seconds 30
     }
 }
 
@@ -1981,7 +2012,7 @@ function Invoke-Main {
     }
 
     $approve = @($ApproveFolder -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if ($ApproveFolder -and -not $approve) {
+    if ($ApproveFolder.Count -gt 0 -and -not $approve) {
         Write-GuardianLog -Level 'ERROR' -Message '-ApproveFolder needs a folder name. Nothing was changed.'
         return $EXIT_PREFLIGHT
     }
@@ -1990,8 +2021,12 @@ function Invoke-Main {
 
     # ----- preflight -----
     $checkPrincipals = $script:ServicePrincipals + @($script:BrowsePrincipal)
-    $pre = Test-Preflight -Path $script:Root -Principals $checkPrincipals -SharedGroups @($sharedGroups.Values) `
-        -DomainName $Domain -SkipSafetyGuard:$Force
+    $check = @{
+        Path = $script:Root; Principals = $checkPrincipals; SharedGroups = @($sharedGroups.Values)
+        DomainName = $Domain; SkipSafetyGuard = $Force
+    }
+    # Only the resident guardian waits. Five minutes, then Task Scheduler's turn.
+    $pre = Wait-Preflight -Check $check -Attempts $(if ($mode -eq 'resident') { 10 } else { 1 })
     foreach ($w in $pre.Warnings) { Write-GuardianLog -Level 'WARN' -Message $w }
     if (-not $pre.Passed) {
         foreach ($p in $pre.Problems) { Write-GuardianLog -Level 'ERROR' -Message $p }
