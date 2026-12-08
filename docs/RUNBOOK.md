@@ -272,6 +272,7 @@ It is locked to administrators and reported on every sweep until you decide.
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
     -File 'C:\Program Files\ScanFolderAclGuardian\ScanFolderAclGuardian.ps1' `
     -RootPath 'D:\Scans' -Domain 'CONTOSO' -ServiceAccount 'svc_scan_acl' `
+    -BrowseGroup 'CONTOSO\Domain Users' -SharedFolder 'Team-Inbox=Team Leads|tmp' `
     -ApproveFolder 'j.doe'
 ```
 
