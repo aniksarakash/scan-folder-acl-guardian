@@ -965,9 +965,10 @@ function New-FolderVerdict {
     )
     return [PSCustomObject]@{
         Path = $Path; Status = $Status; Message = $Message; DryMessage = $DryMessage; DesiredAces = $DesiredAces
-        # A state record to add, and whether the name is a user account. $null
-        # when that was not asked: a link, or a listed shared folder.
-        Record = $null; Resolved = $null
+        # A state record to add, and whether the name is a user account and
+        # which. $null when that was not asked: a link, or a listed shared
+        # folder.
+        Record = $null; Resolved = $null; Sid = $null
     }
 }
 
@@ -1206,7 +1207,10 @@ function Get-FolderPlan {
     catch {
         $verdict = New-FolderVerdict -Path $path -Status 'error' -Message "checking '$path': $($_.Exception.Message)"
     }
-    if ($account -and -not $script:SharedFolders.ContainsKey($Folder.Name)) { $verdict.Resolved = $account.IsUser }
+    if ($account -and -not $script:SharedFolders.ContainsKey($Folder.Name)) {
+        $verdict.Resolved = $account.IsUser
+        if ($account.IsUser) { $verdict.Sid = $account.Sid.Value }
+    }
     return $verdict
 }
 
@@ -1367,10 +1371,13 @@ function Get-LookupProblem {
         Why the lookups behind a plan are not to be believed, or an empty
         string.
     .DESCRIPTION
-        A domain can answer for itself and still not find its users: the wrong
-        one of two domains, or a cache that outlived the connection. Leavers
-        pile up over the years, so only names that resolved at the last sweep
-        count as lost.
+        A domain can answer for itself and still not find its users, or find
+        others with the same names: the wrong one of two domains, a migration,
+        or a cache that outlived the connection.
+
+        Leavers and reused names pile up over the years. So a name that had
+        already stopped resolving at the last sweep does not count, and neither
+        does a folder that is already locked because its name was reused.
     #>
     [CmdletBinding()]
     [OutputType([string])]
@@ -1386,10 +1393,19 @@ function Get-LookupProblem {
     if ($ordinary.Count -ge 5 -and -not ($ordinary | Where-Object { $_.Resolved })) {
         return "None of $($ordinary.Count) folder names is a user account in '$($script:DomainName)'. Check -Domain; list shared folders with -SharedFolder."
     }
-    $known = @($ordinary | Where-Object { $State[$_.Path] -and $State[$_.Path].sid -and -not $State[$_.Path].missing })
-    $lost = @($known | Where-Object { -not $_.Resolved })
-    if ($known.Count -ge 5 -and $lost.Count * 2 -gt $known.Count) {
-        return "$($lost.Count) of $($known.Count) known user accounts stopped resolving at once. If they really are gone, move their folders out of the root."
+    $same = 0
+    $changed = 0
+    $lost = 0
+    foreach ($plan in $ordinary) {
+        $record = $State[$plan.Path]
+        if (-not $record -or -not $record.sid -or $record.missing) { continue }
+        if (-not $plan.Resolved) { $lost++ }
+        elseif ($plan.Sid -eq $record.sid) { $same++ }
+        elseif ($plan.DesiredAces) { $changed++ }
+    }
+    $known = $same + $changed + $lost
+    if ($known -ge 5 -and ($changed + $lost) * 2 -gt $known) {
+        return "Of $known known user accounts, $lost stopped resolving and $changed have a different SID, all at once. Check -Domain. If people really left, move their folders out of the root. After a domain migration, see the runbook."
     }
     return ''
 }

@@ -533,6 +533,51 @@ Describe 'When account lookups cannot be trusted' {
         (Read-FolderState)[(Join-Path $script:root 'user1')].missing | Should -BeTrue
     }
 
+    Context 'Names that now belong to other SIDs' {
+        BeforeEach {
+            # Six users, whose SIDs come from $script:rids.
+            $script:names = 1..6 | ForEach-Object { "user$_" }
+            $script:rids = @{}
+            foreach ($n in $script:names) { $script:rids[$n] = 987600 + [int]$n.Substring(4) }
+            Mock Find-Account {
+                $leaf = ($Name -split '\\')[-1]
+                New-Object ScanFolderGuardian.Account -Property @{ Name = $leaf; Use = 1; Sid = "$($script:GuestSid.AccountDomainSid)-$($script:rids[$leaf])" }
+            } -ParameterFilter { $Name -like '*\user?' }
+            $script:folders = foreach ($n in $script:names) { New-TestFolder $n }
+            Invoke-Sweep -Reason 'startup' | Out-Null
+            Invoke-Sweep -Reason 'fallback' | Out-Null
+            (Get-Summary).compliant | Should -BeTrue
+        }
+
+        It 'stops when most of them change at once, as after a switch to another domain' {
+            $before = $script:folders | ForEach-Object { Get-AllowSid $_ }
+            foreach ($n in $script:names[0..3]) { $script:rids[$n] += 100 }
+
+            foreach ($i in 1, 2) { Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 4 }
+
+            $script:folders | ForEach-Object { Get-AllowSid $_ } | Should -Be $before
+            (Get-Summary).aborted | Should -BeTrue
+
+            # Approving them works while the sweep is stopped.
+            Approve-Folder -Name $script:names[0..3] | Should -Be 1
+            Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 0
+        }
+
+        It 'adds names that changed and names that vanished together' {
+            foreach ($n in $script:names[0..1]) { $script:rids[$n] += 100 }
+            Mock Find-Account { New-Object ScanFolderGuardian.Account -Property @{ Error = 1332 } } -ParameterFilter { $Name -match '\\user[34]$' }
+            Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 4
+        }
+
+        It 'goes on locking reused names that turn up one by one' {
+            foreach ($i in 0..5) {
+                $script:rids[$script:names[$i]] += 100
+                (Invoke-Sweep -Reason 'fallback').Counts['warned'] | Should -Be ($i + 1)
+                Get-AllowSid $script:folders[$i] | Should -Be (Join-Sid)
+            }
+        }
+    }
+
     It 'finds no problem with <_>, and one with an empty domain' -ForEach @($env:COMPUTERNAME, 'BUILTIN') {
         Get-DomainProblem -DomainName $_ | Should -Be ''
         Get-DomainProblem -DomainName '' | Should -Not -Be ''
