@@ -19,7 +19,7 @@
     a summary written by a dry run, which enforces nothing.
 
 .EXAMPLE
-    .\monitor-check.ps1 -SummaryPath 'C:\ProgramData\Guardian\summary.json'
+    .\monitor-check.ps1 -SummaryPath 'C:\Program Files\ScanFolderAclGuardian\Logs\last-sweep.json'
 #>
 [CmdletBinding()]
 param(
