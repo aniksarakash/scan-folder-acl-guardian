@@ -1,160 +1,130 @@
 # Design: Scan Folder ACL Guardian
 
-**Date:** 2026-09-01
-**Status:** Implemented, deployed
+**Date:** 2026-09-01, revised 2026-12-09
+**Status:** Implemented
 **Author:** Anik Sarker Akash
 
 ## Context
 
-A Windows file and print server hosts the common scan destination for a
-~3,000-employee manufacturing group. The scan-management platform creates one
-subfolder per user, named after the user's `sAMAccountName`, on first use.
+A Windows file server hosts the shared scan folder of an organisation. The
+scan-management platform creates one subfolder per user, named after the user's
+`sAMAccountName`, on first use.
 
-The root folder carried an inherited `Everyone: Full Control` ACE. Every
-auto-created subfolder inherited it. The practical effect: any of the ~3,000
-domain accounts could open any other person's scan folder and read whatever was
-in it. The folders contained payslips, national ID cards, contracts, medical
-certificates and HR correspondence.
-
-No exploit was involved. The permissions were doing exactly what they had been
-configured to do, and nobody had noticed the configuration.
+When the root grants a group such as `Everyone`, every new subfolder inherits
+that, and any domain user can read anybody's scans. No exploit is involved. The
+permissions do exactly what they were configured to do.
 
 ## Requirements
 
 **Must:**
 
-1. Make each per-user folder readable only by its owner, plus SYSTEM,
-   Administrators and the scan platform's service account.
-2. Apply to folders that do not exist yet, without human involvement. The
-   platform creates them continuously and unpredictably.
+1. Make each user folder private to its owner, plus SYSTEM, Administrators and
+   the scan platform's service account.
+2. Cover folders that do not exist yet, without human involvement.
 3. Never break the scan platform's ability to write into any folder.
-4. Never guess an owner for a folder whose name is not an account.
-5. Be provable, both before deployment (dry run) and continuously afterwards
-   (a machine-readable compliance signal).
-6. Run on Windows PowerShell 5.1, which is what the server has.
+4. Never guess an owner for a folder whose name is not a user account.
+5. Never hand one person's scans to another because a username was reused.
+6. Be provable, before deployment (dry run) and afterwards (a machine-readable
+   result).
+7. Run on Windows PowerShell 5.1, the only version many file servers have.
 
 **Must not:**
 
-7. Require a reboot, a schema change, or a change to the scan platform.
-8. Lose a scan. Anything that could delete a user's data is out.
+8. Require a reboot, a schema change or a change to the scan platform.
+9. Lose a scan.
 
 ## Options considered
 
-### A. Harden a single script, deploy as a scheduled task  (chosen)
+### A. One script, run as a scheduled task (chosen)
 
-One PowerShell file, one scheduled task. `FileSystemWatcher` for real-time
-enforcement, a timer sweep as a backstop, idempotent comparison so the steady
-state does no writes.
+`FileSystemWatcher` for quick reaction, a timed sweep as the safety net, and a
+comparison before every write so that the steady state writes nothing.
 
-- **For:** deployable the same day; readable by the Windows admin who has to
-  trust it; no build pipeline; Task Scheduler already provides start-at-boot,
-  restart-on-failure and run-as-account; trivial rollback (stop the task).
-- **Against:** a script is easier to edit in place on a server than a signed
-  binary, so change control is a human process rather than a technical one.
+- **For:** readable by the administrator who has to trust it; no build pipeline;
+  Task Scheduler provides start at boot, a repeating trigger and a run-as
+  account; easy to stop.
+- **Against:** a script is easier to change on the server than a signed binary.
 
-### B. A PowerShell module with public/private functions and a manifest
+### B. A PowerShell module with a manifest
 
-- **For:** conventional structure, easier to unit test in isolation, publishable
-  to an internal gallery.
-- **Against:** YAGNI. There is one consumer and one entry point. A manifest, a
-  build step and a versioning story buy nothing here, and the deployment story
-  gets worse: `Copy-Item` becomes `Install-Module` from a repository the server
-  cannot reach.
+- **For:** the usual structure, and it can be published to a gallery.
+- **Against:** there is one consumer and one entry point. A manifest, a build
+  step and a gallery add work and solve nothing here.
 
-### C. A C#/.NET Windows Service
+### C. A C#/.NET Windows service
 
-- **For:** sub-second latency, native event log integration, a signed binary,
-  real service semantics.
-- **Against:** needs a build pipeline, a signing certificate and a debugger
-  before it can do anything the script cannot. The problem is not latency; the
-  problem is that nothing was enforcing anything at all. Optimising the response
-  time of a system that does not exist yet is the wrong first move.
+- **For:** faster reaction, the Windows event log, a signed binary.
+- **Against:** needs a build pipeline and a signing certificate before it can do
+  anything the script cannot. A few seconds of delay are not the problem.
 
-**Decision: A.** C is recorded as future work, justified only if sub-second
-enforcement or event-log integration becomes a requirement.
+**Decision: A.** C makes sense if a response in under a second or the event log
+becomes a requirement.
 
-## Design
+## Decisions
 
-Detailed component and data-flow documentation lives in
-[ARCHITECTURE.md](../ARCHITECTURE.md). The decisions worth recording here are
-the ones where the obvious choice was wrong.
+[ARCHITECTURE.md](../ARCHITECTURE.md) describes how it works. These are the
+choices where the obvious answer was wrong.
 
-### Idempotence is the feature, not an optimisation
+### Compare before writing
 
-Compare before writing, and skip silently when the folder is already correct.
-This is what makes the log readable (it records events, not heartbeats) and what
-makes a 10-minute sweep over 3,000 folders acceptable (the steady state performs
-zero writes).
+A folder that is already correct is neither written nor logged. That keeps the
+log readable and makes a sweep every 10 minutes acceptable.
 
-### `Set-Acl` is not the API to use
+### Not `Set-Acl`
 
-`Set-Acl` writes the whole security descriptor including the SACL, which
-requires `SeSecurityPrivilege`. On a folder whose DACL is already protected -
-every folder this tool has touched - a non-elevated `Set-Acl` fails with
-`PrivilegeNotHeldException` where `FileSystemAclExtensions::SetAccessControl`
-succeeds. Since the guardian spends its entire life re-checking folders it has
-already protected, using `Set-Acl` would have broken it in its own steady state.
-This was verified empirically, not assumed.
+It writes the whole security descriptor, including the audit section, which
+needs `SeSecurityPrivilege`. On a folder that is already protected, a
+non-elevated `Set-Acl` fails where `SetAccessControl` works.
 
-### Fail safe, not fail closed
+### Decide about everything before writing anything
 
-A folder whose name does not resolve to an account is not locked to a guessed
-owner. It might be a legitimate department drop box, and breaking a business
-process to fix a hypothetical is a bad trade. It is left alone if its ACL is
-already narrow, and locked to administrators plus flagged for review only if it
-grants a broad group. A human decides.
+Locking the root takes its old entries off all subfolders at once. A sweep that
+starts with the root sees shared folders that look as if they had always been
+closed, and the dry run shows something else than the real run does. So every
+folder gets a verdict first, and the root is written last.
 
-### Silence must not be able to look like success
+### A name is not an identity
 
-The most dangerous failure mode for a compliance tool is a green light over a
-system it never checked. The sweep therefore treats an unreadable root as a hard
-error with a distinct `rootFailed` flag, a non-zero exit code and
-`compliant: false`, and the JSON summary is written even on the failure path so
-that a monitor reads today's bad news rather than yesterday's good news.
+A username can be given to somebody new, and a name can belong to a group. So
+only user accounts count, everything is compared by SID, and the SID each folder
+was approved for is recorded. The record has to be kept outside the folder:
+locking a folder removes the very entry that showed the conflict.
 
-### The exhaustive sweep is not laziness
+### Shared folders are listed, not guessed
 
-Changing a directory's ACL does not update its `LastWriteTime`. There is no
-cheap "what changed" query to build an incremental sweep on. Measured cost of
-being exhaustive: about 11 seconds for 3,000 folders.
+The tool cannot know whether a folder that is not an account is a department's
+inbox or a leftover. It closes such a folder when it is open to a broad group or
+only through the open root, because that is the exposure it exists to close. It
+leaves smaller groups alone and warns. `-SharedFolder` states the intent.
+
+### Silence must not look like success
+
+The worst failure of a compliance tool is a green light over something it never
+checked. An unreadable root, a damaged state file and lookups that cannot be
+trusted all end in `compliant: false` and a non-zero exit code. The age of the
+summary shows a guardian that does not run.
+
+### Every sweep checks every folder
+
+Changing a directory's ACL does not update its `LastWriteTime`, so there is no
+cheap way to ask what changed.
 
 ## Testing
 
-58 Pester tests, running against real directories with real ACLs. No mocks
-around `Get-Acl` or `SetAccessControl`: mocking them would prove the code calls
-the API, while every bug worth catching lives in what Windows does with the
-descriptor afterwards.
-
-The suite covers the desired-state builder, the bitwise rights comparison,
-inheritance protection, broad-principal detection, the unresolvable-name paths,
-dry-run write suppression, exit-code mapping, JSON summary shape, log rotation,
-the path safety guard, and the root-unreadable regression. A `Benchmark`-tagged
-test builds 3,000 folders and sweeps them twice.
-
-CI runs PSScriptAnalyzer (including `PSUseCompatibleSyntax` for 5.1) and the
-full suite on both Windows PowerShell 5.1 and PowerShell 7.
-
-## Rollout
-
-1. Read-only audit across the full tree. Reviewed every non-resolving name by
-   hand.
-2. Pilot on 40 folders. Verified from a standard user account that a user could
-   open their own folder and was denied on someone else's.
-3. Full enforcement across the tree.
-4. Installed as a resident scheduled task with the JSON summary wired to
-   monitoring.
+The permission tests use real folders and real ACLs. Account lookups and
+failures that cannot be staged are mocked, and so is the Task Scheduler. A
+separate CI job installs and removes the real task. The suite runs on Windows
+PowerShell 5.1 and PowerShell 7.
 
 ## Consequences
 
-**Good:** the exposure is closed and stays closed without human involvement;
-new folders are private within seconds of being created; there is a machine
-signal to alert on; the whole thing is one file that a Windows admin can read.
+**Good:** user folders are private and stay so; new folders open to their owner
+within seconds; there is a result to alert on.
 
-**Accepted costs:** administrators and the service account retain Full Control
-everywhere, because backup and delivery require it; a brief window exists
-between folder creation and enforcement; folders with non-account names need a
-human decision; the tool is a script, so change control is procedural.
+**Accepted:** administrators and the service account can read everything;
+somebody has to list the shared folders, read the warnings and approve
+quarantined folders; change control for a script is a matter of procedure.
 
-**Open:** historical exposure is an incident-response question, not a
-permissions one. Backups taken before remediation still contain the permissive
-ACLs.
+**Open:** the contents of a user folder are not checked. Items with their own
+permissions, or moved in from the same volume, keep them until somebody resets
+them with the command in the runbook.

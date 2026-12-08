@@ -1,88 +1,86 @@
 # Threat model
 
-Scope: a shared scan-destination folder on a Windows file server in an Active
-Directory domain, into which a scan-management platform auto-creates one
-subfolder per user. The organisation has roughly 3,000 employees.
+Scope: a shared scan folder on a Windows file server in an Active Directory
+domain, into which a scan-management platform creates one subfolder per user.
 
 ## What is being protected
 
-Scanned documents. In the deployment this project came from that meant
-payslips, national ID cards, signed contracts, medical certificates and HR
-correspondence. These are the documents people scan *because* they are
-sensitive enough to need a paper trail.
-
-The asset is not the file server. It is the reasonable expectation of ~3,000
-people that a document they scanned for HR is not readable by the entire
-company.
+Scanned documents. People scan things because they matter, and they expect that
+nobody else in the organisation can read them.
 
 ## Assumptions
 
-- The domain controllers and the file server are not already compromised.
-- `BUILTIN\Administrators` on the file server is a trusted group. If it is not,
-  no NTFS ACL helps, because an administrator can take ownership of anything.
-- The scan platform's service account is trusted to write everywhere. It has to
-  be: it creates the folders and drops the files.
-- Users authenticate as themselves over SMB. Shared logins defeat any per-user
-  permission scheme, this one included.
-- NTFS, not ReFS-with-no-ACLs, not a network share mounted from somewhere else.
+- The domain controllers and the file server are not compromised.
+- The administrators of the file server are trusted. No NTFS permission helps
+  against them, because an administrator can take ownership of anything.
+- The scan platform's service account is trusted. It has to write everywhere.
+- Users sign in to the share as themselves. Shared logins defeat any per-user
+  permission.
+- The guardian runs on the server that owns the volume, and the volume is NTFS.
+- Only administrators can change the script, its folder and its state file. The
+  installer sets this up. With a custom `-InstallPath`, the parent folders must
+  be protected too.
 
-## The original exposure
+## The exposure
 
 | | |
 | --- | --- |
-| **Threat** | Any authenticated domain user reading any other user's scans |
-| **Vector** | The scan root carried an inherited `Everyone: Full Control`; every auto-created subfolder inherited it |
-| **Actor** | Any of ~3,000 employees with a domain account and a file explorer |
+| **Threat** | Any domain user reads any other user's scans |
+| **Cause** | The scan root grants a group such as `Everyone`, and every new subfolder inherits that |
 | **Skill required** | Typing a UNC path |
-| **Detection** | None. SMB reads of a share that everyone is allowed to read generate no alert |
-| **Impact** | Confidentiality loss on HR, payroll and identity documents, organisation-wide |
+| **Detection** | None by default. Reading a file you are allowed to read raises no alert |
 
-The uncomfortable part of that table is the "skill required" row. This was not
-an exploit. The permissions were, as configured, working exactly as configured.
+No exploit is involved. The permissions work exactly as configured.
 
-## Threats after remediation
+## Threats and what is left
 
-| # | Threat | Mitigation | Residual risk |
+| # | Threat | Mitigation | What is left |
 | --- | --- | --- | --- |
-| 1 | A newly created folder is exposed between creation and enforcement | Watcher fires in about 3 seconds; the window is bounded and the folder is empty for most of it | A file scanned into a brand-new folder within the settle window is briefly exposed |
-| 2 | A dropped filesystem event leaves a folder unmanaged forever | 10-minute fallback sweep; watcher `Error` triggers an immediate sweep | Worst case exposure is one sweep interval |
-| 3 | An administrator re-adds a broad group by hand | Every sweep re-asserts the desired state and logs the correction | Exposure until the next sweep |
-| 4 | A folder name collides with a different real account | Names come from the platform's `sAMAccountName`, which is unique in the domain | A renamed folder could be re-matched; renames are enforced like creations |
-| 5 | A folder name resolves to no account (shared, legacy, typo) | Never guessed at. Left alone if narrow; locked to administrators and flagged `warned` if it grants a broad group | An operator must review warnings |
-| 6 | The guardian silently stops running | Scheduled task restart-on-failure, plus a JSON summary whose file age is monitored | Requires the monitor to actually be configured |
-| 7 | The guardian reports success without checking anything | An unreadable root is a hard error with `rootFailed: true` and a non-zero exit, covered by a regression test | - |
-| 8 | The service account's password is exposed | Never passed on a command line or written to the log; the installer takes a `SecureString` and hands it to Task Scheduler | Task Scheduler's own credential storage |
-| 9 | An attacker with local admin reads everything | Out of scope by assumption; local admin can take ownership regardless | Accepted |
-| 10 | Backup media or a snapshot preserves the old permissive ACLs | Out of scope for this tool; handled by backup retention policy | Accepted, flagged to the business |
+| 1 | A new folder is open before the guardian gets to it | It inherits from the locked root, so it starts out closed to other users. The watcher then lets its owner in, after about 3 seconds | A folder **moved** into the root keeps its old permissions until the watcher or the next sweep handles it |
+| 2 | A lost filesystem event leaves a folder unhandled | A sweep every 10 minutes, which events cannot postpone, and at once after a watcher error | One sweep interval |
+| 3 | Somebody adds a broad group to a user folder by hand | Every sweep puts the folder back and logs it | One sweep interval |
+| 4 | A leaver's username is given to somebody new, who gets the old scans | The SID each folder was approved for is recorded. A folder that was somebody else's is locked to administrators until a person approves it | On the **first run** there is no record. A leaver's folder that had only inherited access looks like any other, and goes to the new person. Move leavers' folders out first |
+| 5 | A folder is named after a group, and opens to the whole group | Only user accounts count as owners | - |
+| 6 | A folder belongs to no user (shared, old, a typo) | Never guessed at. Locked if a broad group can open it, otherwise a warning. Shared folders are listed with `-SharedFolder` | Somebody has to read the warnings |
+| 7 | The owner of a folder changes its permissions back | The owner is set to Administrators when the guardian runs elevated. Users get Modify, which does not include changing permissions | Users own the **files** they create and can change permissions on those. Change-only share permissions stop that over the network |
+| 8 | A user folder or the root is a junction, and the real folder stays open | A linked root is refused. A linked subfolder is a warning on every sweep and is never written to | The folder behind a linked subfolder is not protected |
+| 9 | The guardian stops running | A trigger every five minutes starts it again. The age of the summary shows a guardian that stays down | Somebody has to set up the monitor |
+| 10 | The guardian reports success without having checked anything | An unreadable root, a damaged state file and account lookups that cannot be trusted all end in `compliant: false` and exit code `4` | With fewer than five folders, the checks on lookups cover only the domain itself |
+| 11 | A user changes the script that runs as SYSTEM | Only administrators can write to the install folder, and the installer refuses one that is a link or holds other files | Parent folders of a custom `-InstallPath` are not checked |
+| 12 | Somebody changes the state file to get a folder | It sits in the install folder, and the guardian refuses a state file inside the scan root | If the file is **lost**, a quarantined folder that was given an entry for the built-in Administrator is handed to the person who has the name |
+| 13 | The password of the task's account leaks | The default is SYSTEM, which has none. Otherwise the installer asks for it as a `SecureString` and hands it to Task Scheduler. It is never logged or put on a command line | Task Scheduler's own storage |
+| 14 | Backups keep files with the old permissions | Out of scope | Check after every restore |
 
-## Deliberate design decisions that are not bugs
+## Deliberate decisions
 
-**Administrators and the service account keep Full Control everywhere.** Backup,
-restore, e-discovery and the scan platform itself all need it. Removing it
-produces folders nobody can back up and a scanner that cannot deliver.
+**Administrators and the service account keep Full Control.** Backup, restore
+and the scan platform need it.
 
-**Users get Modify, not Full Control.** Modify lets a user read, add and delete
-their own scans. Full Control would additionally let them change permissions on
-their own folder, which would let a user re-share their folder with the company
-and quietly recreate the original problem one folder at a time.
+**Users get Modify, not Full Control.** With Full Control a user could open
+their folder to everybody again.
 
-**Unresolvable names are never guessed at.** A folder called `finance-shared`
-might be a department drop box that three people legitimately use. Locking it to
-one invented principal would break a business process to fix a hypothetical. It
-is flagged instead, and a human decides.
+**A folder without an owner is not guessed at, but it can be closed.** A small
+group on an unlisted folder is left alone with a warning. A broad group is not,
+and neither is access that came only from the open root: leaving those would
+leave the exposure in place. The dry run shows both beforehand, and
+`-SharedFolder` keeps a folder open to the group that needs it.
 
-**The root keeps a list-only ACE for a browse group.** Without it, users cannot
-open the share to reach their own folder. It is not inheritable, so it never
-reaches inside a folder. Combine with Access-Based Enumeration so users do not
-even see the list of everyone else's folder names, which is itself mildly
-disclosive (it enumerates staff).
+**A conflict locks the folder.** When it is unclear whose scans these are, a
+person waiting for access is better than the wrong person having it.
+
+**The browse group can list the root.** Without that, users cannot open the
+share. Turn on access-based enumeration, or the folder names show everybody a
+list of all users.
 
 ## What this tool does not do
 
-- It does not encrypt anything at rest.
-- It does not audit reads. Enable object-access auditing separately if you need
-  to know who opened what.
-- It does not fix historical exposure. Anything copied out before remediation
-  is gone; that is an incident-response question, not a permissions one.
-- It does not manage nested folders below the per-user level. Those inherit
-  from the per-user folder, which is the intent.
+- **It does not check the contents of a user folder.** A file with its own entry
+  for Everyone, or one moved in from an open folder on the same volume, keeps
+  those permissions. Windows lets users skip the check on parent folders, so
+  anybody who knows the path can still open it, while the guardian reports
+  `compliant: true`. The [runbook](RUNBOOK.md#step-4-reset-the-contents-once)
+  has the command that resets the contents.
+- It does not manage the permissions of the SMB share.
+- It does not encrypt anything.
+- It does not record who read what. Use object-access auditing for that.
+- It does not undo past exposure. Whatever was copied before stays copied.
