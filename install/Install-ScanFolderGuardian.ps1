@@ -24,7 +24,7 @@
     script checks for that and tells you how to grant it.
 
 .PARAMETER RootPath
-    The common scan folder to protect.
+    The shared scan folder to protect.
 
 .PARAMETER Domain
     Domain the folder names belong to. Defaults to the domain you are signed in

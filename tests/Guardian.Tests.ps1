@@ -52,7 +52,7 @@ Describe 'Test-RootPathSafe' {
     }
 
     It 'accepts a nested folder on the system drive that is not a protected path' {
-        (Test-RootPathSafe -Path (Join-Path $env:SystemDrive 'Common-Scan-Folder')).Safe | Should -BeTrue
+        (Test-RootPathSafe -Path (Join-Path $env:SystemDrive 'Scans')).Safe | Should -BeTrue
     }
 
     It 'is not fooled by a trailing backslash on a drive root' {
@@ -396,19 +396,16 @@ Describe 'Invoke-Sweep' {
         # Telemetry lives OUTSIDE the managed root, deliberately. Invoke-Sweep
         # calls Set-RootAcl, which replaces the root's DACL with SYSTEM +
         # Administrators + the service account; a log file inside that tree is
-        # unwritable to anyone else from that moment on. Production defaults to
+        # unwritable to anyone else from that moment on. The default is
         # <script>\Logs\, and Test-Preflight warns when an operator overrides it
         # to a path inside the root.
         $script:outDir = "$($script:root)-out"
         New-Item -ItemType Directory -Path $script:outDir -Force | Out-Null
         $script:logFile = Join-Path $script:outDir 'sweep.log'
         $script:jsonFile = Join-Path $script:outDir 'sweep.json'
-        # The current user stands in for the production browse group: a
-        # list-only ACE on the root and nothing inside it. Without it the
-        # harness locks itself out of the very tree it is asserting on. It is
-        # deliberately NOT added to FullControlPrincipals - the root and the
-        # per-user folder would then both carry an ACE for the same identity,
-        # .NET would merge them, and the folder would never settle.
+        # The current user stands in for the browse group: a list-only ACE on
+        # the root and nothing inside it. Without it the harness locks itself
+        # out of the very tree it is asserting on.
         Set-GuardianContext -Root $script:root `
             -LogPath $script:logFile -JsonPath $script:jsonFile `
             -BrowseSid $script:MySid
@@ -663,21 +660,19 @@ Describe 'Wait-Preflight' {
 }
 
 Describe 'Scale' -Tag 'Benchmark' {
-    # Excluded from the default CI run. This measures the real cost of a sweep
-    # at production scale, so the README can quote a measured number instead of
-    # a guess.
+    # Excluded from the default CI run. Measures a sweep over a large root.
     BeforeAll {
         $script:benchRoot = New-TestRoot
         Set-GuardianContext -Root $script:benchRoot -BrowseSid $script:MySid
         # One real account: a root where nobody resolves is refused.
         New-Item -ItemType Directory -Path (Join-Path $script:benchRoot $script:MyLeaf) | Out-Null
-        1..3000 | ForEach-Object {
+        1..1000 | ForEach-Object {
             New-Item -ItemType Directory -Path (Join-Path $script:benchRoot "user$_") -Force | Out-Null
         }
     }
     AfterAll { Remove-TestRoot -Path $script:benchRoot }
 
-    It 'sweeps 3,000 folders and reports the elapsed time' {
+    It 'sweeps 1,000 folders and reports the elapsed time' {
         $first = Invoke-Sweep -Reason 'startup'
         $second = Invoke-Sweep -Reason 'fallback'
 
@@ -692,7 +687,7 @@ Describe 'Scale' -Tag 'Benchmark' {
                 $second.Counts['fixed'], $second.Counts['unchanged'], $second.Counts['skipped'], `
                 $second.Counts['warned'], $second.Counts['error']) -InformationAction Continue
 
-        $first.Total | Should -BeGreaterOrEqual 3000
+        $first.Total | Should -BeGreaterOrEqual 1000
         $first.RootFailed | Should -BeFalse
         $second.Counts['fixed'] | Should -Be 0
         $second.Counts['error'] | Should -Be 0

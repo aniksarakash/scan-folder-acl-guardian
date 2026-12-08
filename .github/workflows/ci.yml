@@ -40,11 +40,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The guardian is deployed on servers that still ship Windows
-          # PowerShell 5.1 only, and on newer ones running PowerShell 7. The two
-          # editions differ in a way that matters here: DirectoryInfo.SetAccessControl
-          # exists on .NET Framework and was removed on .NET Core. Both are tested
-          # on every push so the edition probe can never silently rot.
+          # Many file servers have only Windows PowerShell 5.1, others also run
+          # PowerShell 7. The two editions differ in a way that matters here:
+          # DirectoryInfo.SetAccessControl exists on .NET Framework and was
+          # removed on .NET Core. Both are tested on every push so the edition
+          # probe can never silently rot.
           - edition: Windows PowerShell 5.1
             exe: powershell
           - edition: PowerShell 7
@@ -93,7 +93,7 @@ jobs:
       run:
         shell: powershell
     env:
-      ScanRoot: C:\sfag-ci\Common Scans
+      ScanRoot: C:\sfag-ci\Shared Scans
       AppDir: C:\sfag-ci-app
     steps:
       - uses: actions/checkout@v4

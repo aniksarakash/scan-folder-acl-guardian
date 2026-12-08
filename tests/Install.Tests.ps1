@@ -57,7 +57,7 @@ exit 7
 
     It 'reaches the script exactly as it was meant, through the real powershell.exe' {
         $setting = [ordered]@{
-            RootPath       = 'D:\Common Scans\'
+            RootPath       = 'D:\Shared Scans\'
             Domain         = 'CONTOSO'
             ServiceAccount = 'CONTOSO\svc$,svc two'
             BrowseGroup    = ''

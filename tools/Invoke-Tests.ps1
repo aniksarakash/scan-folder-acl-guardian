@@ -17,8 +17,8 @@
     Optional NUnit XML result file, for CI to upload as an artefact.
 
 .PARAMETER IncludeBenchmark
-    Also run the 3,000-folder scale benchmark. Excluded by default: it creates
-    and deletes 3,000 directories and takes roughly 30 seconds.
+    Also run the scale benchmark. Excluded by default: it creates and deletes
+    1,000 directories.
 
 .PARAMETER BenchmarkOnly
     Run only the benchmark.

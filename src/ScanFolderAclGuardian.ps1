@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Multi-function printers driven by a scan-management platform (MyQ, PaperCut,
-    uniFLOW, or a plain scan-to-folder job) typically write into a single common
+    uniFLOW, or a plain scan-to-folder job) typically write into a single shared
     folder and auto-create one subfolder per user, named after the user's
     sAMAccountName. Those subfolders inherit the root folder's ACL, so unless the
     root is locked down every subfolder is readable by whoever can read the root,
@@ -35,7 +35,7 @@
     runs elevated and so can change it.
 
 .PARAMETER RootPath
-    The common scan folder whose immediate subfolders are enforced.
+    The shared scan folder whose immediate subfolders are enforced.
 
 .PARAMETER Domain
     Domain used to build DOMAIN\<foldername> when resolving folder names to
@@ -121,7 +121,7 @@
 .EXAMPLE
     .\ScanFolderAclGuardian.ps1 -RootPath 'D:\Scans' -Domain 'CONTOSO' -ServiceAccount 'svc_scan_acl' -BrowseGroup 'CONTOSO\Domain Users'
 
-    Resident enforcement, the shape used in production.
+    Resident enforcement, the way the installed task runs it.
 
 .EXAMPLE
     .\ScanFolderAclGuardian.ps1 -RootPath 'D:\Scans' -Domain 'CONTOSO' -ServiceAccount 'svc_scan_acl' -ApproveFolder 'j.doe'
@@ -145,7 +145,7 @@
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [Parameter()][string]$RootPath = 'C:\Common-Scan-Folder',
+    [Parameter()][string]$RootPath = 'C:\Scans',
     [Parameter()][string]$Domain = $env:USERDOMAIN,
     [Parameter()][string[]]$ServiceAccount = @(),
     [Parameter()][string]$BrowseGroup = '',
@@ -1708,10 +1708,10 @@ function Test-Preflight {
             $problems += "Cannot read the ACL of '$Path': $($_.Exception.Message)"
         }
 
-        # Reading the audit section (SACL) needs SeSecurityPrivilege, the same
-        # privilege whose absence produced a partially-applied policy in the
-        # original incident. Probing it read-only turns a mid-run failure into a
-        # warning issued before any write happens.
+        # Reading the audit section (SACL) needs SeSecurityPrivilege, which an
+        # elevated administrator and SYSTEM normally hold. Without it the
+        # process is probably under-privileged for ACL writes as well. Probing
+        # it read-only gives a warning before any write happens.
         #
         # Get-Acl -Audit rather than [System.IO.Directory]::GetAccessControl:
         # that static is .NET Framework only, so on PowerShell 7 it threw
@@ -1726,7 +1726,7 @@ function Test-Preflight {
             Write-Debug "Audit-section probe hit an unmapped identity; not a privilege problem: $($_.Exception.Message)"
         }
         catch [System.Security.AccessControl.PrivilegeNotHeldException] {
-            $warnings += "This process does not hold SeSecurityPrivilege. ACL writes can fail part-way through, which is how the original incident left folders half-protected. Run elevated, or as an account granted 'Manage auditing and security log'."
+            $warnings += "This process does not hold SeSecurityPrivilege. ACL writes can fail part-way through and leave some folders unprotected. Run elevated, or as an account granted 'Manage auditing and security log'."
         }
         catch {
             $warnings += "Could not probe SeSecurityPrivilege ($($_.Exception.GetType().Name)): $($_.Exception.Message). If ACL writes fail, run elevated."
