@@ -376,6 +376,32 @@ Describe 'The scheduled task' {
             $script:calls -join ', ' | Should -Be 'folder'
         }
 
+        It 'does the same from a prompt, where an error of <failing> does not stop the script by itself' -ForEach @(
+            @{ failing = 'Disable-ScheduledTask'; calls = 'Disable, Enable, Start' }
+            @{ failing = 'Stop-ScheduledTask'; calls = 'Disable, Stop, Enable, Start' }
+            @{ failing = 'Get-ScheduledTask'; calls = 'Disable, Stop, Enable, Start' }
+            @{ failing = 'Register-ScheduledTask'; calls = 'Disable, Stop, Register, Enable, Start' }
+            @{ failing = 'Register-ScheduledTask', 'Enable-ScheduledTask'; calls = 'Disable, Stop, Register, Enable' }
+            @{ failing = 'Register-ScheduledTask', 'Start-ScheduledTask'; calls = 'Disable, Stop, Register, Enable, Start' }
+        ) {
+            $output = Invoke-FromPrompt -Failing $failing -Script @"
+. '$($script:repo)\install\Install-ScanFolderGuardian.ps1' -DotSourceOnly
+function Protect-InstallFolder {}
+function Grant-TaskAccount {}
+`$old = [PSCustomObject]@{ State = 'Running'; Principal = [PSCustomObject]@{ UserId = 'SYSTEM' } }
+try {
+    Install-GuardianTask -SourceScript '$($script:work)\new.ps1' -InstalledScript '$($script:work)\app.ps1' -Definition @{ TaskName = 'sfag-test' } -RunAsSid 'S-1-5-18' -Existing `$old
+    'went on'
+}
+catch { "stopped: `$_" }
+"calls: `$(`$global:calls -join ', ')."
+"@
+            $output | Should -Match "stopped: $(@($failing)[0]) failed"
+            $output | Should -Match "calls: $calls\."
+            $output | Should -Match $(if (@($failing).Count -gt 1) { "could not be put back: $($failing[1]) failed" } else { 'The old one is back' })
+            if ($failing -notcontains 'Enable-ScheduledTask') { Get-Content -LiteralPath "$($script:work)\app.ps1" | Should -Be 'old' }
+        }
+
         It 'gives up on a task that does not stop' {
             { Wait-TaskStopped -TaskName 'sfag-test' -TimeoutSeconds 0 } | Should -Throw '*did not stop*'
         }
@@ -394,7 +420,8 @@ Describe 'The scheduled task' {
             Mock Get-TaskDefinition { $script:disabled = [bool]$Disabled; $script:argument = $Argument; @{ TaskName = $TaskName } }
             Mock Protect-InstallFolder { throw 'called outside Install-GuardianTask' }
             Mock Install-GuardianTask { $script:calls += 'task' }
-            Mock Start-ScheduledTask { $script:calls += 'start' }
+            # Without -ErrorAction Stop, a failed start would be reported as a started task.
+            Mock Start-ScheduledTask { $script:calls += "start -ErrorAction $($PesterBoundParameters['ErrorAction'])" }
 
             # The script's own parameters, which Invoke-Install reads.
             $RootPath = "$($script:work)\"
@@ -429,7 +456,7 @@ Describe 'The scheduled task' {
             $script:existingTask = [PSCustomObject]@{ State = 'Disabled' }
             $StartNow = $true
             Invoke-Install
-            $script:calls -join ', ' | Should -Be 'check, task, start, check, task, start'
+            $script:calls -join ', ' | Should -Be 'check, task, start -ErrorAction Stop, check, task, start -ErrorAction Stop'
             $script:disabled | Should -BeFalse
         }
 

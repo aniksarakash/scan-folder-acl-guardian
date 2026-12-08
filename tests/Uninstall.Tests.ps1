@@ -62,6 +62,24 @@ Describe 'Uninstalling' {
         $script:calls -join ', ' | Should -Be 'disable'
     }
 
+    It 'deletes no files after <failing> fails, also from a prompt' -ForEach @(
+        @{ failing = 'Disable-ScheduledTask'; calls = 'Disable' }
+        @{ failing = 'Stop-ScheduledTask'; calls = 'Disable, Stop' }
+        @{ failing = 'Get-ScheduledTask'; calls = 'Disable, Stop' }
+        @{ failing = 'Unregister-ScheduledTask'; calls = 'Disable, Stop, Unregister' }
+    ) {
+        $output = Invoke-FromPrompt -Failing $failing -Script @"
+. '$($script:uninstaller)' -DotSourceOnly -TaskName 'sfag-test' -InstallPath '$($script:folder)' -RemoveFiles
+function Test-Elevated { `$true }
+try { Invoke-Uninstall; 'went on' } catch { "stopped: `$_" }
+"calls: `$(`$global:calls -join ', ')."
+"@
+        $output | Should -Match "stopped: $failing failed"
+        $output | Should -Match "calls: $calls\."
+        $output | Should -Not -Match 'Stopped and unregistered'
+        Test-Path -LiteralPath $script:folder | Should -BeTrue
+    }
+
     It 'restores inheritance only after a yes' {
         Mock Confirm-Restore { $false }
         Invoke-Uninstall

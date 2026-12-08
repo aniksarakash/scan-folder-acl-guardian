@@ -99,6 +99,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# The ScheduledTasks cmdlets are functions of a module. Started from a prompt,
+# this script sets the preference above in its own scope, which they do not see.
+# Every call that must succeed therefore needs its own -ErrorAction Stop.
 
 $SCRIPT_NAME = 'ScanFolderAclGuardian.ps1'
 $POWERSHELL = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -496,7 +499,7 @@ function Wait-TaskStopped {
     )
 
     $waited = [System.Diagnostics.Stopwatch]::StartNew()
-    while ((Get-ScheduledTask -TaskName $TaskName -TaskPath '\').State -eq 'Running') {
+    while ((Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop).State -eq 'Running') {
         if ($waited.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw "Task '$TaskName' did not stop within $TimeoutSeconds seconds." }
         Start-Sleep -Milliseconds 500
     }
@@ -522,7 +525,7 @@ function Install-GuardianTask {
         [Parameter()][AllowNull()][object]$Existing
     )
 
-    $task = @{ TaskName = $Definition['TaskName']; TaskPath = '\' }
+    $task = @{ TaskName = $Definition['TaskName']; TaskPath = '\'; ErrorAction = 'Stop' }
     $folder = Split-Path -Path $InstalledScript -Parent
     # An account that no longer resolves could not run the old task either.
     $oldSid = if ($Existing) { try { Get-AccountSid -Account $Existing.Principal.UserId } catch { $null } }
@@ -538,7 +541,7 @@ function Install-GuardianTask {
         Write-Step "Only administrators can write to $folder" 'OK'
         $copying = $true
         Copy-Item -LiteralPath $SourceScript -Destination $InstalledScript -Force
-        Register-ScheduledTask @Definition -Force | Out-Null
+        Register-ScheduledTask @Definition -Force -ErrorAction Stop | Out-Null
     }
     catch {
         $problem = $_
@@ -645,7 +648,7 @@ function Invoke-Install {
     Write-Step "Scheduled task '$TaskName' registered (runs as $RunAsUser)" 'OK'
 
     if ($start) {
-        Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
+        Start-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
         Write-Step 'Task started. The log shows its first sweep.' 'OK'
     }
     else {

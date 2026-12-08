@@ -119,6 +119,50 @@ function Remove-TestRoot {
     Remove-Item -LiteralPath "$Path-state" -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+function Invoke-FromPrompt {
+    <#
+        Runs a piece of script the way somebody at a PowerShell prompt runs a
+        .ps1 file, and returns its output. $ErrorActionPreference is then set in
+        the script's own scope only, which the functions of a module do not see.
+
+        No ScheduledTasks cmdlet in it is real. They all come from a module that
+        notes the call in $calls and, for the names in -Failing, reports an
+        error the way the real ones do: without throwing.
+    #>
+    param([string]$Script, [string[]]$Failing = @())
+
+    $folder = New-TestRoot
+    try {
+        $names = @((Get-Command -Module (Import-Module ScheduledTasks -PassThru) -CommandType Function).Name)
+        $stubs = foreach ($name in $names) {
+            "function $name { [CmdletBinding()] param([Parameter(ValueFromRemainingArguments)]`$Rest) Invoke-Stub '$name' `$ErrorActionPreference }"
+        }
+        Set-Content -LiteralPath "$folder\FakeTasks.psm1" -Value @"
+`$global:calls = @()
+function Invoke-Stub {
+    param([string]`$Name, [string]`$Preference)
+    # The uninstaller looks for the task first. Only the look after that fails.
+    `$first = `$Name -eq 'Get-ScheduledTask' -and 'Stop' -notin `$global:calls
+    if (`$Name -ne 'Get-ScheduledTask') { `$global:calls += `$Name -replace '-.*' }
+    if (`$Name -in '$($Failing -join "','")' -and -not `$first) { Write-Error "`$Name failed" -ErrorAction `$Preference; return }
+    if (`$Name -eq 'Get-ScheduledTask') { [PSCustomObject]@{ State = 'Disabled' } }
+}
+$($stubs -join "`n")
+Export-ModuleMember -Function *-*ScheduledTask*
+"@
+        Set-Content -LiteralPath "$folder\run.ps1" -Value @"
+Import-Module '$folder\FakeTasks.psm1'
+foreach (`$name in '$($names -join "','")') {
+    if ((Get-Command `$name).ModuleName -ne 'FakeTasks') { throw "`$name is the real one." }
+}
+$Script
+"@
+        $output = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "& '$folder\run.ps1' 2>&1 6>&1 | Out-String -Width 500"
+        return $output -join "`n"
+    }
+    finally { Remove-TestRoot $folder }
+}
+
 function Set-GuardianContext {
     <# Populates the script-scope state that the enforcement functions read. #>
     param(

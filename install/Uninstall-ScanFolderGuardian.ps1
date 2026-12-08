@@ -70,6 +70,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# The ScheduledTasks cmdlets are functions of a module. Started from a prompt,
+# this script sets the preference above in its own scope, which they do not see.
+# Every call that must succeed therefore needs its own -ErrorAction Stop.
 
 function Write-Step {
     param([string]$Message)
@@ -130,8 +133,8 @@ function Uninstall-GuardianTask {
         [Parameter()][int]$TimeoutSeconds = 30
     )
 
-    $task = @{ TaskName = $TaskName; TaskPath = '\' }
-    if (-not (Get-ScheduledTask @task -ErrorAction SilentlyContinue)) {
+    $task = @{ TaskName = $TaskName; TaskPath = '\'; ErrorAction = 'Stop' }
+    if (-not (Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue)) {
         Write-Step "No scheduled task named '$TaskName' found; nothing to unregister."
         return
     }
