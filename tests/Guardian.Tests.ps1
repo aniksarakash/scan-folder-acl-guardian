@@ -590,6 +590,8 @@ Describe 'Scale' -Tag 'Benchmark' {
     BeforeAll {
         $script:benchRoot = New-TestRoot
         Set-GuardianContext -Root $script:benchRoot -BrowseSid $script:MySid
+        # One real account: a root where nobody resolves is refused.
+        New-Item -ItemType Directory -Path (Join-Path $script:benchRoot $script:MyLeaf) | Out-Null
         1..3000 | ForEach-Object {
             New-Item -ItemType Directory -Path (Join-Path $script:benchRoot "user$_") -Force | Out-Null
         }

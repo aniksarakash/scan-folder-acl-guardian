@@ -363,3 +363,81 @@ Describe 'ConvertTo-SharedFolderMap' {
         { ConvertTo-SharedFolderMap -Value $_ } | Should -Throw
     }
 }
+
+Describe 'When account lookups cannot be trusted' {
+    BeforeEach { Initialize-Scenario }
+    AfterEach {
+        Remove-TestRoot $script:root
+        Remove-TestRoot $script:out
+    }
+
+    It 'changes nothing with a wrong -Domain, and does not call that compliant' {
+        $f = New-TestFolder $script:MyLeaf
+        Invoke-Sweep -Reason 'startup' | Out-Null
+        $before = Get-AllowSid $f
+        Use-Scenario @{ DomainName = 'NOSUCHDOMAIN' }
+
+        $s = Invoke-Sweep -Reason 'fallback'
+
+        Get-ExitCode -Summary $s | Should -Be 4
+        (Get-Summary).compliant | Should -BeFalse
+        Get-AllowSid $f | Should -Be $before
+    }
+
+    It 'changes nothing when not one of five folders is an account' {
+        $f = New-TestFolder 'shared0' -Allow $script:MySid, $script:Everyone -Protected
+        1..4 | ForEach-Object { New-TestFolder "shared$_" | Out-Null }
+
+        $s = Invoke-Sweep -Reason 'startup'
+
+        Get-ExitCode -Summary $s | Should -Be 4
+        Get-AllowSid $f | Should -Match 'S-1-1-0'
+        (Get-Acl -LiteralPath $script:root).AreAccessRulesProtected | Should -BeFalse
+
+        # Listed folders are not evidence either way.
+        Use-Scenario @{ SharedFolders = @{ shared1 = $null } }
+        Get-ExitCode -Summary (Invoke-Sweep -Reason 'startup') | Should -Be 2
+    }
+
+    It 'stops when most known accounts vanish at once, but not for leavers who went one by one' {
+        New-TestFolder $script:MyLeaf | Out-Null
+        $names = 1..5 | ForEach-Object { "user$_" }
+        foreach ($n in $names) { New-TestFolder $n -Allow 'S-1-5-32-544', $script:DeadSid -Protected | Out-Null }
+        Invoke-Sweep -Reason 'startup' | Out-Null
+        $setMissing = {
+            param([bool]$Missing)
+            Update-FolderState {
+                param($state)
+                foreach ($n in $names) {
+                    $p = Join-Path $script:root $n
+                    $state[$p] = New-FolderRecord -Path $p -Sid $script:DeadSid -Missing:$Missing
+                }
+            }
+        }
+
+        & $setMissing $false
+        Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 4
+        Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 4
+
+        & $setMissing $true
+        Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 0
+
+        # One more leaver is noted, and no longer counts at the next sweep.
+        Update-FolderState { param($state) $state[(Join-Path $script:root 'user1')].missing = $false }
+        Invoke-Sweep -Reason 'fallback' | Out-Null
+        (Read-FolderState)[(Join-Path $script:root 'user1')].missing | Should -BeTrue
+    }
+
+    It 'finds no problem with <_>, and one with an empty domain' -ForEach @($env:COMPUTERNAME, 'BUILTIN') {
+        Get-DomainProblem -DomainName $_ | Should -Be ''
+        Get-DomainProblem -DomainName '' | Should -Not -Be ''
+    }
+
+    It 'accepts a domain that only its users prove, such as one given by its DNS name' {
+        $domainSid = $script:GuestSid.AccountDomainSid
+        Mock Find-Account { New-Object ScanFolderGuardian.Account -Property @{ Error = 1332 } } -ParameterFilter { $Name -eq 'contoso.com\' }
+        Mock Find-Account { New-Object ScanFolderGuardian.Account -Property @{ Name = 'krbtgt'; Use = 1; Sid = "$domainSid-502" } } `
+            -ParameterFilter { $Name -eq 'contoso.com\krbtgt' }
+        Get-DomainProblem -DomainName 'contoso.com' | Should -Be ''
+    }
+}

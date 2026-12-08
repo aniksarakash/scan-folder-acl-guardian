@@ -483,6 +483,38 @@ function Resolve-Sid {
     return $account.Sid
 }
 
+function Get-DomainProblem {
+    <#
+    .SYNOPSIS
+        Why accounts in -Domain cannot be looked up, or an empty string.
+    .DESCRIPTION
+        With a wrong domain or a broken trust every folder name is "not an
+        account", and a sweep that checked nobody's folder would look clean.
+        The domain itself has to resolve, and so does a group that exists in
+        every domain: Domain Users (513), or Administrators (544) in BUILTIN.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$DomainName)
+
+    # Without a domain, Windows would search everywhere for each folder name.
+    if ([string]::IsNullOrWhiteSpace($DomainName)) { return '-Domain is empty.' }
+
+    $found = Find-Account -Name "$DomainName\"
+    $domainSid = if ($found.IsDomain) { $found.Sid }
+    else {
+        # krbtgt is in every Active Directory domain and cannot be renamed.
+        $found = Find-Account -Name "$DomainName\krbtgt"
+        if ($found.IsUser) { $found.Sid.AccountDomainSid }
+    }
+    if (-not $domainSid) { return "Domain '$DomainName' does not resolve (Windows error $($found.Error))." }
+
+    $rid = if ($domainSid.Value -eq 'S-1-5-32') { 544 } else { 513 }
+    $group = Find-Account -Sid "$domainSid-$rid"
+    if (-not $group.IsGroup) { return "Accounts in domain '$DomainName' do not resolve (Windows error $($group.Error))." }
+    return ''
+}
+
 function Get-RequiredSid {
     <#
     .SYNOPSIS
@@ -1029,6 +1061,7 @@ function Get-FolderPlan {
     )
 
     $path = [System.IO.Path]::Combine($script:Root, $Folder.Name)
+    $account = $null
     try {
         # The ACL of a link is not the ACL of the folder behind it.
         if (Test-IsLink -Folder $Folder) {
@@ -1040,12 +1073,12 @@ function Get-FolderPlan {
         $account = Find-Account -Name "$($script:DomainName)\$($Folder.Name)"
         $verdict = Get-FolderVerdict -Path $path -Acl (Get-Acl -LiteralPath $path) -Account $account `
             -Record $State[$path] -RootWillChange:$RootWillChange
-        if (-not $script:SharedFolders.ContainsKey($Folder.Name)) { $verdict.Resolved = $account.IsUser }
-        return $verdict
     }
     catch {
-        return New-FolderVerdict -Path $path -Status 'error' -Message "checking '$path': $($_.Exception.Message)"
+        $verdict = New-FolderVerdict -Path $path -Status 'error' -Message "checking '$path': $($_.Exception.Message)"
     }
+    if ($account -and -not $script:SharedFolders.ContainsKey($Folder.Name)) { $verdict.Resolved = $account.IsUser }
+    return $verdict
 }
 
 function Test-IgnoredFolder {
@@ -1155,6 +1188,39 @@ function Set-RootAcl {
         Write-GuardianLog -Level 'ERROR' -Message "setting root ACL on '$Path': $($_.Exception.Message)"
         return 'error'
     }
+}
+
+function Get-LookupProblem {
+    <#
+    .SYNOPSIS
+        Why the lookups behind a plan are not to be believed, or an empty
+        string.
+    .DESCRIPTION
+        A domain can answer for itself and still not find its users: the wrong
+        one of two domains, or a cache that outlived the connection. Leavers
+        pile up over the years, so only names that resolved at the last sweep
+        count as lost.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Plans
+    )
+
+    $problem = Get-DomainProblem -DomainName $script:DomainName
+    if ($problem) { return $problem }
+
+    $ordinary = @($Plans | Where-Object { $null -ne $_.Resolved })
+    if ($ordinary.Count -ge 5 -and -not ($ordinary | Where-Object { $_.Resolved })) {
+        return "None of $($ordinary.Count) folder names is a user account in '$($script:DomainName)'. Check -Domain; list shared folders with -SharedFolder."
+    }
+    $known = @($ordinary | Where-Object { $State[$_.Path] -and $State[$_.Path].sid -and -not $State[$_.Path].missing })
+    $lost = @($known | Where-Object { -not $_.Resolved })
+    if ($known.Count -ge 5 -and $lost.Count * 2 -gt $known.Count) {
+        return "$($lost.Count) of $($known.Count) known user accounts stopped resolving at once. If they really are gone, move their folders out of the root."
+    }
+    return ''
 }
 
 function Save-SweepState {
@@ -1282,6 +1348,11 @@ function Invoke-Sweep {
             }
         }
     )
+
+    $problem = Get-LookupProblem -State $state -Plans $plans
+    if ($problem) {
+        return Complete-Sweep @sweep -Aborted -Problem "$problem Nothing was changed this sweep."
+    }
 
     # ----- write -----
     try {
@@ -1411,6 +1482,7 @@ function Test-Preflight {
         [Parameter(Mandatory)][string]$Path,
         [Parameter()][AllowEmptyCollection()][string[]]$Principals = @(),
         [Parameter()][AllowEmptyCollection()][string[]]$SharedGroups = @(),
+        [Parameter()][AllowEmptyString()][string]$DomainName = $env:COMPUTERNAME,
         [Parameter()][switch]$SkipSafetyGuard
     )
 
@@ -1428,6 +1500,9 @@ function Test-Preflight {
         $safety = Test-RootPathSafe -Path $Path
         if (-not $safety.Safe) { $problems += "$($safety.Reason) Pass -Force to override." }
     }
+
+    $domainProblem = Get-DomainProblem -DomainName $DomainName
+    if ($domainProblem) { $problems += "$domainProblem Check -Domain and this machine's trust with the domain." }
 
     foreach ($p in $Principals) {
         if ([string]::IsNullOrWhiteSpace($p)) { continue }
@@ -1637,7 +1712,8 @@ function Invoke-Main {
 
     # ----- preflight -----
     $checkPrincipals = $script:ServicePrincipals + @($script:BrowsePrincipal)
-    $pre = Test-Preflight -Path $script:Root -Principals $checkPrincipals -SharedGroups @($sharedGroups.Values) -SkipSafetyGuard:$Force
+    $pre = Test-Preflight -Path $script:Root -Principals $checkPrincipals -SharedGroups @($sharedGroups.Values) `
+        -DomainName $Domain -SkipSafetyGuard:$Force
     foreach ($w in $pre.Warnings) { Write-GuardianLog -Level 'WARN' -Message $w }
     if (-not $pre.Passed) {
         foreach ($p in $pre.Problems) { Write-GuardianLog -Level 'ERROR' -Message $p }
