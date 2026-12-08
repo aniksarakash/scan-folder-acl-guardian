@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Scan Folder ACL Guardian: per-user scan folders locked to their owner">
   <title>Scan Folder ACL Guardian</title>
-  <desc>A scanner feeds a common scan folder. Folders that were open to everyone are locked, one by one, to their individual owners.</desc>
+  <desc>A scanner feeds a shared scan folder. Folders that were open to everyone are locked, one by one, to their individual owners.</desc>
 
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
@@ -98,18 +98,18 @@
 
   <g class="t">
     <text x="64" y="112" class="title" fill="url(#accent)">Scan Folder ACL Guardian</text>
-    <text x="66" y="146" class="sub">Every scan folder private to its owner. Automatically. Forever.</text>
+    <text x="66" y="146" class="sub">Every user's scan folder, private to its owner.</text>
 
     <g transform="translate(66,170)">
       <rect width="196" height="26" rx="13" fill="#7f1d1d" opacity="0.55" stroke="#f87171" stroke-width="1"/>
-      <text x="14" y="17.5" class="chip" fill="#fecaca">BEFORE: 3,000 EXPOSED</text>
+      <text x="14" y="17.5" class="chip" fill="#fecaca">BEFORE: OPEN TO ALL</text>
       <rect x="212" width="186" height="26" rx="13" fill="#14532d" opacity="0.55" stroke="#4ade80" stroke-width="1"/>
-      <text x="226" y="17.5" class="chip" fill="#bbf7d0">AFTER: 0 EXPOSED</text>
+      <text x="226" y="17.5" class="chip" fill="#bbf7d0">AFTER: OWNER ONLY</text>
     </g>
 
     <text x="66" y="242" class="lbl" fill="#64748b">Windows PowerShell 5.1 and PowerShell 7</text>
-    <text x="66" y="260" class="lbl" fill="#64748b">FileSystemWatcher: a new folder is private in about 3 seconds</text>
-    <text x="66" y="278" class="lbl" fill="#64748b">3,000 folders re-verified in about 11 seconds</text>
+    <text x="66" y="260" class="lbl" fill="#64748b">FileSystemWatcher: a new folder opens to its owner in seconds</text>
+    <text x="66" y="278" class="lbl" fill="#64748b">Fallback sweep: every folder re-checked every 10 minutes</text>
   </g>
 
   <g transform="translate(690,96)">
@@ -170,13 +170,13 @@
       <g transform="translate(52,26) scale(0.62)" color="#22c55e" class="lockD" filter="url(#soft)">
         <use href="#padlock" width="40" height="52"/>
       </g>
-      <text x="0" y="86" class="t lbl">m.khan</text>
+      <text x="0" y="86" class="t lbl">m.lee</text>
     </g>
 
     <g transform="translate(0,146)">
       <rect width="422" height="30" rx="8" fill="#0f172a" stroke="#1e293b"/>
       <circle cx="18" cy="15" r="5" fill="url(#safe)" class="pulse"/>
-      <text x="34" y="19.5" class="t" font-size="11.5" fill="#94a3b8">SYSTEM + Administrators + service account | owner: Modify | everyone else: denied</text>
+      <text x="34" y="19.5" class="t" font-size="11.5" fill="#94a3b8">SYSTEM + Administrators + service account | owner: Modify | nobody else</text>
     </g>
   </g>
 </svg>

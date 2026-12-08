@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 430" width="1000" height="430" role="img" aria-label="The permissions on one user's scan folder, before and after enforcement">
   <title>One folder's ACL, before and after</title>
-  <desc>Two permission panes for D:\Scans\a.smith. Before: inheritance is on and the folder carries an inherited Everyone Full control entry, so all 3,000 domain accounts can read it. After: inheritance is disabled and the folder grants Full control to SYSTEM, Administrators and the scan service account, Modify to CONTOSO\a.smith, and nothing to anybody else.</desc>
+  <desc>Two permission panes for D:\Scans\a.smith. Before: inheritance is on and the folder carries an inherited Everyone Full control entry, so every account in the domain can read it. After: inheritance is disabled and the folder grants Full control to SYSTEM, Administrators and the scan service account, Modify to CONTOSO\a.smith, and nothing to anybody else.</desc>
 
   <defs>
     <linearGradient id="ba-bg" x1="0" y1="0" x2="1" y2="1">
@@ -37,7 +37,7 @@
     <line x1="0" y1="42" x2="430" y2="42" stroke="#7f1d1d" stroke-width="1.5"/>
     <text class="ui head" x="18" y="26" fill="#fca5a5">BEFORE</text>
     <rect x="300" y="12" width="114" height="19" rx="9.5" fill="#450a0a" stroke="#b91c1c"/>
-    <text class="ui badge" x="357" y="25.5" text-anchor="middle" fill="#fca5a5">3,000 READERS</text>
+    <text class="ui badge" x="357" y="25.5" text-anchor="middle" fill="#fca5a5">ALL ACCOUNTS</text>
 
     <text class="mono path" x="18" y="66">D:\Scans\a.smith</text>
     <line x1="18" y1="78" x2="412" y2="78" stroke="#334155"/>
@@ -61,17 +61,16 @@
     </g>
 
     <line x1="18" y1="238" x2="412" y2="238" stroke="#334155" stroke-dasharray="3 4"/>
-    <text class="ui note" x="18" y="262" fill="#fca5a5">a.smith's payslips, ID scans and contracts are</text>
+    <text class="ui note" x="18" y="262" fill="#fca5a5">Everything a.smith has ever scanned is</text>
     <text class="ui note" x="18" y="280" fill="#fca5a5">readable by every other account in the domain.</text>
-    <text class="ui note" x="18" y="308">Nothing was misconfigured by accident. The folder is</text>
-    <text class="ui note" x="18" y="324">doing exactly what the root ACL told it to do.</text>
+    <text class="ui note" x="18" y="308">No exploit is needed. The folder is</text>
+    <text class="ui note" x="18" y="324">doing exactly what the root ACL tells it to do.</text>
   </g>
 
   <!-- ============================ ARROW ============================ -->
   <g transform="translate(468,150)">
     <line x1="0" y1="46" x2="46" y2="46" stroke="#818cf8" stroke-width="2.5" marker-end="url(#ba-arrow)"/>
     <text class="ui badge" x="30" y="30" text-anchor="middle" fill="#a5b4fc">GUARDIAN</text>
-    <text class="ui note" x="30" y="72" text-anchor="middle" font-size="10.5">~3 s</text>
   </g>
 
   <!-- ============================ AFTER ============================= -->
@@ -82,7 +81,7 @@
     <line x1="0" y1="42" x2="430" y2="42" stroke="#166534" stroke-width="1.5"/>
     <text class="ui head" x="18" y="26" fill="#86efac">AFTER</text>
     <rect x="312" y="12" width="102" height="19" rx="9.5" fill="#052e16" stroke="#15803d"/>
-    <text class="ui badge" x="363" y="25.5" text-anchor="middle" fill="#86efac">1 READER</text>
+    <text class="ui badge" x="363" y="25.5" text-anchor="middle" fill="#86efac">1 USER</text>
 
     <text class="mono path" x="18" y="66">D:\Scans\a.smith</text>
     <line x1="18" y1="78" x2="412" y2="78" stroke="#334155"/>
@@ -111,13 +110,13 @@
     </g>
 
     <line x1="18" y1="238" x2="412" y2="238" stroke="#334155" stroke-dasharray="3 4"/>
-    <text class="ui note" x="18" y="262" fill="#86efac">Everyone is gone, and cannot come back: the guardian</text>
-    <text class="ui note" x="18" y="280" fill="#86efac">re-checks and takes it straight off again.</text>
+    <text class="ui note" x="18" y="262" fill="#86efac">Everyone is gone. If somebody adds it back, the next</text>
+    <text class="ui note" x="18" y="280" fill="#86efac">sweep takes it off again (every 10 minutes).</text>
     <text class="ui note" x="18" y="308">Administrators and the service account keep Full control</text>
     <text class="ui note" x="18" y="324">on purpose - backup and scan delivery both need it.</text>
   </g>
 
   <!-- footer -->
-  <text class="ui note" x="28" y="392" font-size="11.5">Reconstructed for documentation. The domain, host, share path and every account name are placeholders.</text>
+  <text class="ui note" x="28" y="392" font-size="11.5">A drawing, not a screenshot. The domain, host, share path and every account name are placeholders.</text>
   <rect x="0" y="424" width="1000" height="6" fill="url(#ba-accent)" opacity="0.9"/>
 </svg>
