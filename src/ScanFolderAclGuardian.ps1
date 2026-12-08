@@ -40,6 +40,8 @@
     Zero or more accounts granted FullControl everywhere, typically the scan
     platform's service account, which must be able to write into every folder.
     Accepts 'DOMAIN\name' or bare 'name' (prefixed with -Domain automatically).
+    Several accounts can also be given as one comma-separated string, which is
+    the only form 'powershell -File' can pass.
 
 .PARAMETER BrowseGroup
     Optional group granted list-only rights on the root (not inherited) so users
@@ -144,10 +146,16 @@ $ALLOW = [System.Security.AccessControl.AccessControlType]::Allow
 # reaches a user subfolder.
 $LIST_ONLY = [System.Security.AccessControl.FileSystemRights]'ReadAttributes, ReadExtendedAttributes, ListDirectory, ReadPermissions, Synchronize'
 
-# Identities that must never hold an Allow ACE on a per-user scan folder.
-$BROAD_PRINCIPAL_PATTERN = 'Everyone|BUILTIN\\Users|Authenticated Users|Domain Users|ANONYMOUS LOGON|Guests|INTERACTIVE'
+$SYNC = [System.Security.AccessControl.FileSystemRights]::Synchronize
 
-$SYSTEM_PRINCIPALS = @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')
+# Identities that must never hold an Allow ACE on a per-user scan folder, by
+# SID because the names are translated on non-English Windows: Everyone,
+# Authenticated Users, Interactive, Network, Anonymous, BUILTIN\Users,
+# BUILTIN\Guests, and Domain Users / Domain Guests of any domain.
+$BROAD_SID_PATTERN = '^(S-1-1-0|S-1-5-(11|4|2|7)|S-1-5-32-54[56]|S-1-5-21-.+-51[34])$'
+
+# SYSTEM and BUILTIN\Administrators.
+$SYSTEM_SIDS = [System.Security.Principal.SecurityIdentifier[]]@('S-1-5-18', 'S-1-5-32-544')
 
 $EXIT_CLEAN = 0
 $EXIT_CHANGED = 1
@@ -161,6 +169,80 @@ $EXIT_PREFLIGHT = 4
 # System.IO.FileSystemAclExtensions. Probed once here rather than per call.
 $USE_ACL_EXTENSIONS = -not [System.IO.DirectoryInfo].GetMethod(
     'SetAccessControl', [type[]]@([System.Security.AccessControl.DirectorySecurity]))
+
+# ---------------------------------------------------------------------------
+# Windows API
+# ---------------------------------------------------------------------------
+# NTAccount.Translate says neither what kind of account a name is nor why a
+# lookup failed. Without the first, a folder called Finance is opened to the
+# whole Finance group; without the second, an unreachable domain controller
+# looks like "not an account". A type can be loaded only once per process.
+if (-not ('ScanFolderGuardian.Native' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+
+namespace ScanFolderGuardian
+{
+    public class Account
+    {
+        public string Name = "";
+        public SecurityIdentifier Sid;
+        public int Use;    // SID_NAME_USE
+        public int Error;  // Win32 error, 0 when the lookup worked
+
+        // ERROR_NONE_MAPPED, or a deleted, invalid or unknown SID.
+        public bool NotFound { get { return Error == 1332 || (Error == 0 && Use >= 6 && Use <= 8); } }
+        // A person: SidTypeUser, and not a computer or managed service account.
+        public bool IsUser { get { return Error == 0 && Use == 1 && !Name.EndsWith("$"); } }
+        // SidTypeGroup, SidTypeAlias or SidTypeWellKnownGroup.
+        public bool IsGroup { get { return Error == 0 && (Use == 2 || Use == 4 || Use == 5); } }
+        public bool IsDomain { get { return Error == 0 && Use == 3; } }
+    }
+
+    public static class Native
+    {
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool LookupAccountName(string system, string name, byte[] sid, ref int sidSize,
+            StringBuilder domain, ref int domainSize, out int use);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool LookupAccountSid(string system, byte[] sid, StringBuilder name, ref int nameSize,
+            StringBuilder domain, ref int domainSize, out int use);
+
+        public static Account FindName(string name)
+        {
+            Account found = new Account();
+            found.Name = name.Substring(name.LastIndexOf('\\') + 1);
+            byte[] sid = new byte[SecurityIdentifier.MaxBinaryLength];
+            int sidSize = sid.Length, domainSize = 1024;
+            if (LookupAccountName(null, name, sid, ref sidSize, new StringBuilder(domainSize), ref domainSize, out found.Use))
+                found.Sid = new SecurityIdentifier(sid, 0);
+            else
+                found.Error = Marshal.GetLastWin32Error();
+            return found;
+        }
+
+        public static Account FindSid(SecurityIdentifier sid)
+        {
+            Account found = new Account();
+            found.Sid = sid;
+            byte[] bytes = new byte[sid.BinaryLength];
+            sid.GetBinaryForm(bytes, 0);
+            int nameSize = 1024, domainSize = 1024;
+            StringBuilder name = new StringBuilder(nameSize);
+            if (LookupAccountSid(null, bytes, name, ref nameSize, new StringBuilder(domainSize), ref domainSize, out found.Use))
+                found.Name = name.ToString();
+            else
+                found.Error = Marshal.GetLastWin32Error();
+            return found;
+        }
+    }
+}
+'@
+}
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -307,26 +389,54 @@ function Test-RootPathSafe {
     return $result
 }
 
+function Find-Account {
+    <#
+    .SYNOPSIS
+        Looks up an account name or a SID: the SID, the kind of account, and
+        the error code when the lookup failed.
+    .DESCRIPTION
+        Does not throw: a folder name that is not an account is a routine
+        condition on a scan share (shared department folders, stale folders,
+        typos). NotFound says exactly that. Any other Error means the question
+        was never answered, and the caller must not treat it as "no".
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Name')][string]$Name,
+        [Parameter(Mandatory, ParameterSetName = 'Sid')][System.Security.Principal.SecurityIdentifier]$Sid
+    )
+
+    if ($Sid) { return [ScanFolderGuardian.Native]::FindSid($Sid) }
+    return [ScanFolderGuardian.Native]::FindName($Name)
+}
+
 function Resolve-Sid {
     <#
     .SYNOPSIS
-        Translates an account name to a SID, or $null when it does not resolve.
-    .DESCRIPTION
-        Returns $null instead of throwing by design: a folder name that is not
-        an account is an expected, routine condition on a scan share (shared
-        department folders, stale folders, typos), not an error.
+        Translates a configured principal to a SID, or $null when it does not
+        resolve.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][AllowEmptyString()][string]$AccountName)
 
     if ([string]::IsNullOrWhiteSpace($AccountName)) { return $null }
-    try {
-        return ([System.Security.Principal.NTAccount]$AccountName).Translate(
-            [System.Security.Principal.SecurityIdentifier])
-    }
-    catch {
-        return $null
-    }
+    $account = Find-Account -Name $AccountName
+    if ($account.Error -ne 0 -or $account.IsDomain) { return $null }
+    return $account.Sid
+}
+
+function Get-RequiredSid {
+    <#
+    .SYNOPSIS
+        The SID of a configured principal. Throws when it does not resolve, so
+        a half-known configuration can never reach an ACL.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$AccountName)
+
+    $sid = Resolve-Sid -AccountName $AccountName
+    if (-not $sid) { throw "Principal '$AccountName' does not resolve to a SID." }
+    return $sid
 }
 
 function Resolve-PrincipalName {
@@ -356,12 +466,12 @@ function New-AccessRule {
     [CmdletBinding()]
     [OutputType([System.Security.AccessControl.FileSystemAccessRule])]
     param(
-        [Parameter(Mandatory)][string]$Identity,
+        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$Sid,
         [Parameter(Mandatory)][System.Security.AccessControl.FileSystemRights]$Rights,
         [Parameter()][System.Security.AccessControl.InheritanceFlags]$Inheritance = $CI_OI
     )
     return New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $Identity, $Rights, $Inheritance, $PROP, $ALLOW)
+        $Sid, $Rights, $Inheritance, $PROP, $ALLOW)
 }
 
 function Get-DesiredAceSet {
@@ -373,29 +483,30 @@ function Get-DesiredAceSet {
         write" and "what we accept as already correct" cannot drift apart. That
         drift is what makes naive versions of this script rewrite every folder
         on every sweep.
+
+        One ACE per SID, and the first one wins. Windows merges two entries for
+        the same identity, so a folder named after the service account would
+        otherwise never match what was written to it.
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
     param(
-        [Parameter()][AllowEmptyString()][AllowNull()][string]$UserIdentity,
+        [Parameter()][AllowNull()][System.Security.Principal.SecurityIdentifier]$UserSid,
         [Parameter()][System.Security.AccessControl.FileSystemRights]$UserRightsValue = $FULL,
-        [Parameter()][AllowEmptyCollection()][string[]]$FullControlPrincipals = @(),
-        [Parameter()][AllowEmptyString()][string]$ListOnlyPrincipal = ''
+        [Parameter()][AllowEmptyCollection()][System.Security.Principal.SecurityIdentifier[]]$FullControlSids = @(),
+        [Parameter()][AllowNull()][System.Security.Principal.SecurityIdentifier]$ListOnlySid
     )
 
-    $aces = @()
-    foreach ($p in $FullControlPrincipals) {
-        if (-not [string]::IsNullOrWhiteSpace($p)) {
-            $aces += [PSCustomObject]@{ Identity = $p; Rights = $FULL; Inheritance = $CI_OI }
-        }
+    $aces = @(
+        foreach ($s in $FullControlSids) { [PSCustomObject]@{ Sid = $s; Rights = $FULL; Inheritance = $CI_OI } }
+        if ($UserSid) { [PSCustomObject]@{ Sid = $UserSid; Rights = $UserRightsValue; Inheritance = $CI_OI } }
+        if ($ListOnlySid) { [PSCustomObject]@{ Sid = $ListOnlySid; Rights = $LIST_ONLY; Inheritance = $NOINH } }
+    )
+    $unique = @()
+    foreach ($ace in $aces) {
+        if (-not ($unique | Where-Object { $_.Sid -eq $ace.Sid })) { $unique += $ace }
     }
-    if (-not [string]::IsNullOrWhiteSpace($UserIdentity)) {
-        $aces += [PSCustomObject]@{ Identity = $UserIdentity; Rights = $UserRightsValue; Inheritance = $CI_OI }
-    }
-    if (-not [string]::IsNullOrWhiteSpace($ListOnlyPrincipal)) {
-        $aces += [PSCustomObject]@{ Identity = $ListOnlyPrincipal; Rights = $LIST_ONLY; Inheritance = $NOINH }
-    }
-    return , $aces
+    return , $unique
 }
 
 function Test-AclMatchesDesired {
@@ -403,15 +514,15 @@ function Test-AclMatchesDesired {
     .SYNOPSIS
         True when the folder's ACL already equals the desired state.
     .DESCRIPTION
-        Rights are compared bitwise rather than by string, because .NET reads
-        rights back in normalised form: 'Modify' comes back as
-        'Modify, Synchronize'. A string comparison would mark every folder
+        Rights are compared as values with Synchronize added to both sides,
+        because .NET reads rights back in normalised form: 'Modify' comes back
+        as 'Modify, Synchronize'. A string comparison would mark every folder
         permanently non-compliant and rewrite it on every sweep, forever.
 
         A folder passes only when inheritance is disabled, there are no Deny
-        ACEs, the identity set matches exactly with no extras, and every ACE
-        carries at least the intended rights and exactly the intended
-        inheritance flags.
+        ACEs, the SIDs match exactly with no extras, and every ACE carries
+        exactly the intended rights and flags. "At least the intended rights"
+        is not enough: it accepts a user raised from Modify to Full Control.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -422,16 +533,17 @@ function Test-AclMatchesDesired {
 
     if (-not $Acl.AreAccessRulesProtected) { return $false }
 
-    $actual = @($Acl.Access)
+    $actual = @($Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
     if ($actual | Where-Object { $_.AccessControlType -eq 'Deny' }) { return $false }
     if ($actual.Count -ne $DesiredAces.Count) { return $false }
 
     foreach ($want in $DesiredAces) {
-        $matched = @($actual | Where-Object { $_.IdentityReference.Value -eq $want.Identity })
+        $matched = @($actual | Where-Object { $_.IdentityReference -eq $want.Sid })
         if ($matched.Count -ne 1) { return $false }
         $have = $matched[0]
-        if (($have.FileSystemRights -band $want.Rights) -ne $want.Rights) { return $false }
+        if (($have.FileSystemRights -bor $SYNC) -ne ($want.Rights -bor $SYNC)) { return $false }
         if ($have.InheritanceFlags -ne $want.Inheritance) { return $false }
+        if ($have.PropagationFlags -ne $PROP) { return $false }
     }
     return $true
 }
@@ -446,9 +558,8 @@ function Test-HasBroadAccess {
     [OutputType([bool])]
     param([Parameter(Mandatory)][System.Security.AccessControl.DirectorySecurity]$Acl)
 
-    $broad = $Acl.Access | Where-Object {
-        $_.AccessControlType -eq 'Allow' -and
-        $_.IdentityReference.Value -match $BROAD_PRINCIPAL_PATTERN
+    $broad = $Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -match $BROAD_SID_PATTERN
     }
     return [bool]$broad
 }
@@ -489,7 +600,10 @@ function Set-ManagedAcl {
     <#
     .SYNOPSIS
         Writes the desired ACL: inheritance off, existing ACEs removed, desired
-        ACEs applied. Honours -WhatIf and -DryRun.
+        ACEs applied. Honours -WhatIf.
+    .DESCRIPTION
+        Starts from an empty descriptor instead of editing the current one,
+        because .NET refuses to edit an ACL whose entries are out of order.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([bool])]
@@ -500,11 +614,10 @@ function Set-ManagedAcl {
 
     if (-not $PSCmdlet.ShouldProcess($Path, 'Replace NTFS ACL')) { return $false }
 
-    $acl = Get-Acl -LiteralPath $Path
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
-    foreach ($rule in @($acl.Access)) { $acl.RemoveAccessRule($rule) | Out-Null }
     foreach ($want in $DesiredAces) {
-        $acl.AddAccessRule((New-AccessRule -Identity $want.Identity -Rights $want.Rights -Inheritance $want.Inheritance))
+        $acl.AddAccessRule((New-AccessRule -Sid $want.Sid -Rights $want.Rights -Inheritance $want.Inheritance))
     }
     # Set-DirectoryAcl, not Set-Acl: see that function for why writing the
     # whole descriptor breaks re-enforcement on folders we already protected.
@@ -534,14 +647,14 @@ function Set-RootAcl {
     param([Parameter(Mandatory)][string]$Path)
 
     try {
-        $desired = Get-DesiredAceSet -FullControlPrincipals $script:FullControlPrincipals `
-            -ListOnlyPrincipal $script:BrowsePrincipal
+        $desired = Get-DesiredAceSet -FullControlSids $script:AdminSids -ListOnlySid $script:BrowseSid
         $current = Get-Acl -LiteralPath $Path
 
         if (Test-AclMatchesDesired -Acl $current -DesiredAces $desired) { return 'unchanged' }
 
         if ($script:IsDryRun) {
-            Write-GuardianLog -Level 'DRY-RUN' -Message "would reset root ACL on '$Path' to $($script:FullControlPrincipals -join ', ')$(if ($script:BrowsePrincipal) { " + $($script:BrowsePrincipal) (list-only)" })."
+            $who = @('SYSTEM', 'Administrators') + $script:ServicePrincipals
+            Write-GuardianLog -Level 'DRY-RUN' -Message "would reset root ACL on '$Path' to $($who -join ', ')$(if ($script:BrowsePrincipal) { " + $($script:BrowsePrincipal) (list-only)" })."
             return 'fixed'
         }
 
@@ -572,10 +685,16 @@ function Set-UserFolderAcl {
     param([Parameter(Mandatory)][string]$FolderPath)
 
     $folderName = Split-Path -Path $FolderPath -Leaf
-    $identity = Resolve-PrincipalName -Name $folderName -DomainName $script:DomainName
-    $sid = Resolve-Sid -AccountName $identity
+    # Always prefixed, unlike a configured principal: an '@' in a folder name
+    # must not turn it into a logon name from some other domain.
+    $identity = "$($script:DomainName)\$folderName"
 
     try {
+        $account = Find-Account -Name $identity
+        if ($account.Error -ne 0 -and -not $account.NotFound) {
+            throw "looking up '$identity' failed with Windows error $($account.Error), so it is not known whether this is an account."
+        }
+        $sid = if ($account.IsUser) { $account.Sid } else { $null }
         $current = Get-Acl -LiteralPath $FolderPath
 
         # Not an AD account: a shared department folder, a stale folder, a typo.
@@ -586,7 +705,7 @@ function Set-UserFolderAcl {
         if (-not $sid) {
             if (-not (Test-HasBroadAccess -Acl $current)) { return 'skipped' }
 
-            $desired = Get-DesiredAceSet -FullControlPrincipals $script:FullControlPrincipals
+            $desired = Get-DesiredAceSet -FullControlSids $script:AdminSids
             if ($script:IsDryRun) {
                 Write-GuardianLog -Level 'DRY-RUN' -Message "would lock '$FolderPath' to administrators only: name does not resolve to an account, yet its ACL grants a broad group."
                 return 'warned'
@@ -596,8 +715,8 @@ function Set-UserFolderAcl {
             return 'warned'
         }
 
-        $desired = Get-DesiredAceSet -UserIdentity $identity -UserRightsValue $script:UserRightsValue `
-            -FullControlPrincipals $script:FullControlPrincipals
+        $desired = Get-DesiredAceSet -UserSid $sid -UserRightsValue $script:UserRightsValue `
+            -FullControlSids $script:AdminSids
 
         # The idempotence gate: skip silently when already correct. Without it
         # the log fills with thousands of no-op lines every sweep and real
@@ -961,21 +1080,19 @@ function Invoke-Main {
         New-Item -ItemType Directory -Path $logDir -Force | Out-Null
     }
 
-    $script:FullControlPrincipals = @($SYSTEM_PRINCIPALS)
-    foreach ($svc in $ServiceAccount) {
-        if (-not [string]::IsNullOrWhiteSpace($svc)) {
-            $script:FullControlPrincipals += (Resolve-PrincipalName -Name $svc -DomainName $Domain)
+    # powershell -File hands over a list as one string, so split it here.
+    $script:ServicePrincipals = @(
+        foreach ($svc in ($ServiceAccount -split ',')) {
+            if ($svc.Trim()) { Resolve-PrincipalName -Name $svc.Trim() -DomainName $Domain }
         }
-    }
+    )
     $script:BrowsePrincipal = if ($BrowseGroup) { Resolve-PrincipalName -Name $BrowseGroup -DomainName $Domain } else { '' }
 
     $mode = if ($script:IsDryRun) { 'DRY-RUN' } elseif ($SweepOnly) { 'sweep-only' } else { 'resident' }
     Write-GuardianLog "=== Scan Folder ACL Guardian starting: mode=$mode root='$($script:Root)' domain='$Domain' ==="
 
     # ----- preflight -----
-    $checkPrincipals = @($script:FullControlPrincipals)
-    if ($script:BrowsePrincipal) { $checkPrincipals += $script:BrowsePrincipal }
-
+    $checkPrincipals = $script:ServicePrincipals + @($script:BrowsePrincipal)
     $pre = Test-Preflight -Path $script:Root -Principals $checkPrincipals -SkipSafetyGuard:$Force
     foreach ($w in $pre.Warnings) { Write-GuardianLog -Level 'WARN' -Message $w }
     if (-not $pre.Passed) {
@@ -983,6 +1100,8 @@ function Invoke-Main {
         Write-GuardianLog -Level 'ERROR' -Message 'Preflight failed. Nothing was changed.'
         return $EXIT_PREFLIGHT
     }
+    $script:AdminSids = $SYSTEM_SIDS + @($script:ServicePrincipals | ForEach-Object { Get-RequiredSid $_ })
+    $script:BrowseSid = if ($script:BrowsePrincipal) { Get-RequiredSid $script:BrowsePrincipal } else { $null }
 
     # ----- startup sweep -----
     $summary = Invoke-Sweep -Reason 'startup'
