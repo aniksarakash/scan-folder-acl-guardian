@@ -36,7 +36,8 @@
     runs elevated and so can change it.
 
 .PARAMETER RootPath
-    The shared scan folder whose immediate subfolders are enforced.
+    The shared scan folder whose immediate subfolders are enforced. There is no
+    default: without it the script changes nothing and exits with 4.
 
 .PARAMETER Domain
     Domain used to build DOMAIN\<foldername> when resolving folder names to
@@ -147,7 +148,7 @@
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [Parameter()][string]$RootPath = 'C:\Scans',
+    [Parameter()][string]$RootPath,
     [Parameter()][string]$Domain = $env:USERDOMAIN,
     [Parameter()][string[]]$ServiceAccount = @(),
     [Parameter()][string]$BrowseGroup = '',
@@ -2078,6 +2079,13 @@ function Invoke-Main {
     $logDir = Split-Path -Path $script:LogPath -Parent
     if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
         New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+    }
+
+    # Not a mandatory parameter: that would prompt, or exit with 1, which here
+    # means "changes applied". Not a default either: the folder might exist.
+    if ([string]::IsNullOrWhiteSpace($RootPath)) {
+        Write-GuardianLog -Level 'ERROR' -Message 'Which folder should be protected? Pass -RootPath. Nothing was changed.'
+        return $EXIT_PREFLIGHT
     }
 
     # powershell -File hands over a list as one string, so split it here.

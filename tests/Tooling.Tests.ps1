@@ -21,6 +21,18 @@ Describe 'Get-Help' {
     }
 }
 
+Describe '-RootPath' {
+    It 'has no default and is never asked for in <_>' -ForEach @(
+        'src\ScanFolderAclGuardian.ps1', 'install\Install-ScanFolderGuardian.ps1', 'install\Uninstall-ScanFolderGuardian.ps1'
+    ) {
+        # A default folder can really exist, and a run without settings would lock it.
+        $file = Join-Path $script:repo $_
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$null)
+        ($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'RootPath' }).DefaultValue | Should -BeNullOrEmpty
+        (Get-Command $file).Parameters['RootPath'].Attributes.Mandatory | Should -Not -Contain $true
+    }
+}
+
 Describe 'Invoke-Tests.ps1' {
     It 'exits with <code> when <label>' -ForEach @(
         @{ label = 'everything passes'; code = 0; second = "Describe 'b' { It 'b' { } }" }

@@ -463,8 +463,13 @@ catch { "stopped: `$_" }
         It 'touches nothing when <label>' -ForEach @(
             @{ label = 'the dry run fails'; message = 'dry run failed' }
             @{ label = 'it is not elevated'; message = '*elevated*' }
+            @{ label = 'there is no -RootPath'; message = '*Pass -RootPath.' }
         ) {
-            if ($label -eq 'it is not elevated') { Mock Test-Elevated { $false } } else { Mock Assert-GuardianDryRun { throw 'dry run failed' } }
+            switch ($label) {
+                'the dry run fails' { Mock Assert-GuardianDryRun { throw 'dry run failed' } }
+                'it is not elevated' { Mock Test-Elevated { $false } }
+                'there is no -RootPath' { $RootPath = '' }
+            }
             { Invoke-Install } | Should -Throw $message
             $script:calls.Count | Should -Be 0
             Should -Invoke Get-ScheduledTask -Times 0 -Exactly

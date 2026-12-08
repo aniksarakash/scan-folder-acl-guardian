@@ -674,6 +674,18 @@ Describe 'The script as a process' {
         (Get-Summary).compliant | Should -BeTrue
     }
 
+    It 'exits with 4 and says why when there is <label>' -ForEach @(
+        @{ label = 'no -RootPath'; with = @() }
+        @{ label = 'a blank -RootPath'; with = '-RootPath', ' ' }
+    ) {
+        # -DryRun, so that this stays harmless if a default ever comes back.
+        $fixed = '-SweepOnly', '-DryRun', '-StateFile', $script:StatePath, '-LogFile', $script:logFile
+        $null | & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script:ScriptPath @fixed @with | Out-Null
+        $LASTEXITCODE | Should -Be 4
+        Get-Content -LiteralPath $script:logFile | Should -Match 'ERROR: Which folder should be protected\? Pass -RootPath\.'
+        Test-Path -LiteralPath (Split-Path $script:StatePath) | Should -BeFalse
+    }
+
     It 'exits with 4 and changes nothing for <label>' -ForEach @(
         @{ label = 'a wrong domain'; with = '-Domain', 'NOSUCHDOMAIN' }
         @{ label = 'an unknown shared folder group'; with = '-SharedFolder', 'dept=NOSUCH\ghosts' }

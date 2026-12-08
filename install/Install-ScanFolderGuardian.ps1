@@ -26,7 +26,8 @@
     script checks for that and tells you how to grant it.
 
 .PARAMETER RootPath
-    The shared scan folder to protect.
+    The shared scan folder to protect. There is no default: without it nothing
+    is installed.
 
 .PARAMETER Domain
     Domain the folder names belong to. Defaults to the domain you are signed in
@@ -576,7 +577,7 @@ function Invoke-Install {
     if (-not (Test-Path -LiteralPath $sourceScript)) {
         throw "Cannot find the guardian script at '$sourceScript'. Run this installer from the repository's install\ directory."
     }
-    if (-not $RootPath) { throw 'Which folder should be protected? Pass -RootPath.' }
+    if ([string]::IsNullOrWhiteSpace($RootPath)) { throw 'Which folder should be protected? Pass -RootPath.' }
     if (-not (Test-Path -LiteralPath $RootPath -PathType Container)) {
         throw "RootPath '$RootPath' does not exist. Create the scan folder first, or correct the path."
     }
