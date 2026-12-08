@@ -75,11 +75,13 @@ same volume, keep what they had. See the
 | Folder | Verdict |
 | --- | --- |
 | A junction or symbolic link | `warned`, never written to. Its ACL says nothing about the folder behind it. |
+| A name that ends in a space or a dot | `warned`, never written to. Windows drops that character from an ordinary path, which then leads to another folder. |
 | Listed with `-SharedFolder` | Set to the group, or to administrators only. Wins over a user account with the same name. |
 | The lookup failed | `error`. A failed lookup is not the same as "not an account". |
 | A user account, no conflict | Set to that user. `unchanged` if it already is. |
 | A user account, but the folder was somebody else's | Quarantined: locked to administrators, `warned` on every sweep until `-ApproveFolder`. |
 | Anything else, open to a broad group | Locked to administrators, `warned`. |
+| Anything else, with an object entry | The same. .NET does not list these entries, and Windows honours them. |
 | Anything else, open only through the old root permissions | `warned`. Locking the root closes it. |
 | Anything else, open to other accounts | Left as it is, `warned` on every sweep. |
 | Anything else | `skipped`: only administrators can open it. |
@@ -117,7 +119,8 @@ folder was approved for.
 1. Read the state file, the root and all subfolders, and give each a verdict.
 2. Stop if the lookups cannot be trusted: the domain does not resolve, five or
    more unlisted folders exist and none is a user account, or more than half of
-   at least five known accounts have vanished since the last sweep.
+   at least five known accounts have vanished or changed their SID since the
+   last sweep.
 3. Check that the root can be changed, if it has to be.
 4. Save the new records, write the subfolders, then write the root.
 
@@ -145,7 +148,8 @@ is what gives the user access within seconds.
 `FileSystemWatcher` is best-effort: when its buffer overflows, events are lost.
 The buffer is raised from 8 to 64 KB, and after any watcher error the guardian
 starts a new watcher and sweeps at once. If it cannot start one, the sweeps go
-on and it tries again every 30 seconds.
+on and it tries again every 30 seconds. If new watchers keep failing, it waits
+longer each time, up to one sweep interval.
 
 A sweep checks every folder, not only recent ones, because **changing a
 directory's ACL does not update its `LastWriteTime`**. There is no cheap "what
@@ -181,7 +185,7 @@ handled, a non-elevated `Set-Acl` fails where the direct call works.
 | State file damaged or not writable, or lookups not to be trusted | Nothing is changed. `aborted: true`, exit `4`. |
 | One folder fails | Counted as an error, the sweep goes on. Exit `3`. |
 | Unexpected error | Logged. Exit `3`. |
-| The watcher fails | New watcher and an immediate sweep. |
+| The watcher fails | An immediate sweep and a new watcher, with a growing delay if it keeps failing. |
 
 The exit codes apply to one-shot runs. The resident guardian ends with `4` when
 its startup sweep fails as a whole. Later on it stays up and tries again at the

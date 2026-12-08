@@ -54,6 +54,12 @@ run and list your shared folders with `-SharedFolder`.
   domain problem or with a wrong `-Domain` could report `compliant: true`.
 - A shared folder that was open through the root lost its users without a
   warning.
+- A folder with an object entry, which .NET does not list, could be reported as
+  compliant while somebody else had access.
+- For a folder whose name ends in a space or a dot, the permissions of the folder
+  without that character were read and replaced.
+- `Get-Help` did not show the help of the scripts.
+- The test run passed when a test file could not be loaded.
 - A junction was reported as compliant while the folder behind it stayed open.
   Hidden folders were not checked at all.
 - Steady folder activity could put off the fallback sweep for ever, and a broken

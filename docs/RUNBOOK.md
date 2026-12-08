@@ -24,12 +24,16 @@ the volume, unless it says otherwise.
 4. **Check the share permissions.** Users need Change on the SMB share, not Full
    Control. See [Share permissions](#share-permissions).
 5. **Take a permissions snapshot.** This is your rollback. It covers the root
-   and its subfolders, not the files inside them. The file lists user names, so
-   keep it where only administrators can read it.
+   and its subfolders, not the files inside them. The file lists user names, and
+   the rollback applies whatever it says, so only administrators may read or
+   change it. The commands create a new folder and close it, because every
+   signed-in user can write to a plain new folder under `C:\`. If `C:\rollback`
+   exists already, use another name.
 
 ```powershell
 $root = 'D:\Scans'
-New-Item -ItemType Directory 'C:\rollback' -Force | Out-Null
+New-Item -ItemType Directory 'C:\rollback' -ErrorAction Stop | Out-Null
+icacls 'C:\rollback' /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
 
 @(Get-Item -LiteralPath $root -Force) + @(Get-ChildItem -LiteralPath $root -Directory -Force) |
     Where-Object { -not $_.LinkType } |
@@ -71,6 +75,8 @@ as nothing changes in between.
 | `would lock '...' to administrators only: it is not a user account, yet its ACL grants a broad group` | The same, for a folder with its own entry for a group such as Everyone. |
 | `... is not a user account and is open to: ... Left as it is.` | Not changed, but reported on every sweep until you list it or remove that access. |
 | `would lock '...' to administrators only. '...' is not given to ...` | The folder looks like somebody else's. See [Quarantined folders](#quarantined-folders). |
+| `would lock '...' to administrators only: ... its ACL has an object entry` | The same, for a kind of entry that Explorer and `Get-Acl` do not show properly. |
+| `... ends in a space or a dot` | Windows cannot reach this folder through an ordinary path, so it is not protected. Rename or remove it through a path that starts with `\\?\`. |
 | `... is a link to ...` | A junction or symbolic link. The folder behind it is not protected. Replace it with a real folder. |
 
 Folders that are not accounts and that only administrators can open are counted
@@ -178,13 +184,16 @@ path can still open such a file. The guardian does not see it and reports
 
 Reset the contents of each user folder once after the first enforcing sweep, and
 again from time to time if your scan platform moves files into place. The
-state file lists the user folders, so shared and quarantined folders are left
-alone:
+state file lists the user folders. A folder that used to be a user's and is now
+shared is still in it, so name your shared folders in the first line. A folder
+quarantined because its username was reused is reset too, which does not open it
+to anybody:
 
 ```powershell
+$shared = 'Team-Inbox', 'tmp'     # the folder names in your -SharedFolder
 $state = 'C:\Program Files\ScanFolderAclGuardian\State\ApprovedFolders.json'
 $folders = (Get-Content -LiteralPath $state -Raw -Encoding UTF8 | ConvertFrom-Json).folders |
-    Where-Object { $_.sid } | ForEach-Object { $_.path }
+    Where-Object { $_.sid -and (Split-Path $_.path -Leaf) -notin $shared } | ForEach-Object { $_.path }
 
 foreach ($folder in $folders) {
     try {
@@ -241,8 +250,9 @@ only through the root. So read the log after the first sweep.
    gets the same username, the folder is quarantined instead of handed over.
 
 Do this first when many people leave at once. When more than
-half of the known accounts (at least five) stop resolving between two sweeps,
-the guardian assumes that the lookups are broken and changes nothing.
+half of the known accounts (at least five) stop resolving or get another SID
+between two sweeps, the guardian assumes that the lookups are broken and changes
+nothing.
 
 ### Someone gets a new username
 
@@ -250,6 +260,42 @@ The folder keeps its old name, so the guardian warns that it "is not a user
 account and is open to" the new name. Rename the folder to the new username. If
 the scan platform has already created one, move the files into it and delete the
 old folder.
+
+### The domain is migrated
+
+After a migration the same usernames have new SIDs. The guardian cannot tell
+that from reused usernames, so it stops with "have a different SID, all at once"
+and changes nothing. The same happens when `-Domain` is wrong, so check that
+first.
+
+If every username still belongs to the same person, approve the folders in **one
+run**. When only some are approved, the rest may be locked by the next sweep. Do
+not delete the state file instead: the folders carry the old SIDs, and without
+records all of them are locked.
+
+```powershell
+Disable-ScheduledTask -TaskName 'ScanFolderAclGuardian'
+Stop-ScheduledTask    -TaskName 'ScanFolderAclGuardian'
+
+$app = 'C:\Program Files\ScanFolderAclGuardian'
+# Folders that the recorded account can still open, so no quarantined ones
+$names = (Get-Content -LiteralPath "$app\State\ApprovedFolders.json" -Raw -Encoding UTF8 | ConvertFrom-Json).folders |
+    Where-Object { $_.sid -and -not $_.missing } |
+    Where-Object { (Get-Acl -LiteralPath $_.path).GetSecurityDescriptorSddlForm('Access').Contains(";$($_.sid))") } |
+    ForEach-Object { Split-Path $_.path -Leaf }
+$names.Count     # should be close to your number of users
+
+& "$app\ScanFolderAclGuardian.ps1" -RootPath 'D:\Scans' -Domain 'CONTOSO' -ServiceAccount 'svc_scan_acl' `
+    -BrowseGroup 'CONTOSO\Domain Users' -SharedFolder 'Team-Inbox=Team Leads', 'tmp' -ApproveFolder $names
+```
+
+Use the new domain here. From then on only the new accounts can open the
+folders. One name that is not an account in the new domain stops the whole run;
+leave it out and try again. If the migration tool has already replaced the old
+SIDs on the folders, `$names` comes out too short. Make the list by hand then,
+without the quarantined folders.
+
+Enable the task again, or run the installer again if `-Domain` has changed.
 
 ### Quarantined folders
 
@@ -289,11 +335,12 @@ Do not add entries to a quarantined folder by hand.
 `State\ApprovedFolders.json` in the install folder records which account each
 folder was approved for. Include it in the server's backup.
 
-If it is **lost**, the guardian starts again from the permissions on disk.
-Quarantined folders stay locked, because a folder locked to administrators is
-not handed out without a record. There is one exception: if somebody has added
-an entry for the built-in Administrator account to it, the folder is handed to
-the person who has the name.
+If it is **lost**, the guardian starts again from the permissions on disk. A
+quarantined folder then stays locked only if inheritance is off and nobody but
+administrators and service accounts has an entry on it. That is how the guardian
+leaves it. If somebody has since turned inheritance back on, or added an entry
+for a group, for the built-in Administrator or for the person who has the name,
+that person gets the folder, without a warning.
 
 If it is **damaged**, nothing is changed and the sweep ends with `aborted`.
 Restore it from a backup, or delete it to start again as above.
@@ -351,6 +398,13 @@ account:
 .\install\Uninstall-ScanFolderGuardian.ps1                 # the task
 .\install\Uninstall-ScanFolderGuardian.ps1 -RemoveFiles    # and the script, logs and state file
 ```
+
+> **Save the state file first** if you may install the guardian again. A
+> reinstall without it hands quarantined folders to whoever has the name now,
+> if inheritance was turned back on or the old permissions were restored in
+> between. Copy `State\ApprovedFolders.json` to a place that only administrators
+> can open, and put it back before you install. Or move the quarantined folders
+> out of the root.
 
 **Turn inheritance back on.** This asks first, or takes `-Force`:
 

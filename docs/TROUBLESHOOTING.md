@@ -5,8 +5,9 @@ Start with the log. For the installed task it is
 
 ## Exit code 4, or the task stops right after it starts
 
-Nothing was changed, unless the last error is `setting root ACL`. The `ERROR`
-lines in the log say what is wrong:
+Nothing was changed, unless the log has an error that starts with `setting root
+ACL`. In that case the subfolders have already been changed. The `ERROR` lines
+in the log say what is wrong:
 
 | Message | What to do |
 | --- | --- |
@@ -15,7 +16,7 @@ lines in the log say what is wrong:
 | `... is a drive root` / `... inside the protected system path` | Use a folder of its own. `-Force` overrides this, at your own risk. |
 | `Domain '...' does not resolve`, `Principal '...' does not resolve to a SID` | Check the name, `-Domain` and the server's trust with the domain. At startup the resident guardian keeps trying for about five minutes. |
 | `None of N folder names is a user account` | Wrong `-Domain`, or the platform does not name folders after `sAMAccountName`. If they really are shared folders, list them with `-SharedFolder`. |
-| `N of M known user accounts stopped resolving at once` | Usually a domain problem. If the people really left, move their folders out of the root. |
+| `Of N known user accounts, ... stopped resolving and ... have a different SID, all at once` | Usually a wrong `-Domain` or a domain problem. If the people really left, move their folders out of the root. After a migration, see the [runbook](RUNBOOK.md#the-domain-is-migrated). |
 | `State file '...' is damaged` | Restore it from a backup, or [delete it](RUNBOOK.md#the-state-file). |
 | `cannot enumerate '...'`, `cannot change the permissions of '...'` | Run elevated, or as an account with Full Control of the root. |
 
@@ -59,8 +60,9 @@ or as `BUILTIN\group` for a local one. It must be a group, not a user.
 
 `skipped` means that the folder name is not a user account and that only
 administrators can open the folder. That is safe, and it is not logged. If it
-should have been a user's folder, check the name and `-Domain`. On a file server
-in another domain than the users, the default is the wrong one.
+should have been a user's folder, check the name and `-Domain`. The default is
+the domain you are signed in to, which is this computer when you use a local
+account. If the users are in another domain, pass it.
 
 ## A file in a locked folder can still be read by others
 
@@ -76,7 +78,8 @@ the user folders, not their contents. See
 2. **Is the root on this server?** `FileSystemWatcher` is not reliable over the
    network. Run the guardian on the server that owns the volume.
 3. **Does the log mention a watcher error or `cannot watch`?** Then folders are
-   handled by the sweeps until the watcher is back.
+   handled by the sweeps until the watcher is back. When errors keep coming,
+   the next watcher starts after up to one sweep interval.
 
 The sweep every 10 minutes catches the folder in any case.
 
@@ -96,8 +99,8 @@ summary instead.
 ## The monitor stays on WARNING
 
 A warning repeats on every sweep until somebody deals with it: a quarantined
-folder, an unlisted folder that is open to somebody, or a link. The log names
-the folder.
+folder, an unlisted folder that is open to somebody, a link, or a name that ends
+in a space or a dot. The log names the folder.
 
 ## "Access to the path is denied" for the log file
 
