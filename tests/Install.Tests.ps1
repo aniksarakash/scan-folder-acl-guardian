@@ -222,6 +222,32 @@ Describe 'A link in the install folder that appears after the check' {
     }
 }
 
+Describe 'An install folder that becomes a link after the check' {
+    It 'is not followed' {
+        $script:work = New-TestRoot
+        $target = New-TestRoot
+        $behind = Join-Path $target 'inner'
+        New-Item -ItemType Directory -Path $behind | Out-Null
+        Set-TestAcl -Path $behind -Allow $script:MySid, 'S-1-5-19'
+        $before = $target, $behind | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }
+        $folder = Join-Path $script:work 'app'
+        New-Item -ItemType Junction -Path $folder -Target $target | Out-Null
+        Mock Invoke-AclTool {} -ParameterFilter { $Argument -contains '/setowner' }
+
+        try {
+            { Protect-InstallFolder -Path $folder -RunAsSid 'S-1-5-18' } | Should -Throw '*is a link*'
+            $target, $behind | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl } | Should -Be $before
+            (Get-ChildItem -LiteralPath $target -Force).Name | Should -Be 'inner'
+        }
+        finally {
+            Set-TestAcl -Path $folder -Allow $script:MySid
+            [System.IO.Directory]::Delete($folder)
+            Remove-TestRoot $script:work
+            Remove-TestRoot $target
+        }
+    }
+}
+
 Describe 'The scheduled task' {
     BeforeEach {
         # Nothing here may reach the real Task Scheduler.

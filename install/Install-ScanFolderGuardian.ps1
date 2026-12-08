@@ -395,6 +395,7 @@ function Protect-InstallFolder {
     $info = [System.IO.DirectoryInfo]$Path
     if ($PSVersionTable.PSVersion.Major -gt 5) { [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $acl) }
     else { $info.SetAccessControl($acl) }
+    if ((Get-Item -LiteralPath $Path -Force).LinkType) { throw "InstallPath '$Path' is a link. Use a real folder." }
 
     New-Item -ItemType Directory -Path (Join-Path $Path 'Logs'), (Join-Path $Path 'State') -Force | Out-Null
 
