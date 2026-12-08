@@ -1,27 +1,34 @@
 #Requires -Version 5.1
-#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     Installs Scan Folder ACL Guardian as a resident scheduled task.
 
 .DESCRIPTION
-    Copies the guardian script to an install directory, registers a scheduled
-    task that starts it at boot and restarts it if it ever stops, then runs a
-    one-off dry-run sweep so you can see what it would do before it does it.
+    Run it from an elevated PowerShell. In this order it:
 
-    The task is registered with 'Run whether user is logged on or not', which
-    requires the account to hold the 'Log on as a batch job' right. The script
-    checks for that and tells you how to grant it rather than failing later
-    with an opaque scheduler error.
+      1. runs the guardian once as a dry run, so you see what it would do. If
+         that fails, nothing is installed and an existing task is left alone.
+      2. creates the install folder, where only administrators can write, and
+         copies the script into it.
+      3. registers the scheduled task. A task that is already there is stopped
+         and replaced in one step. If that fails, the old one is started again.
 
-    Nothing is enforced by this installer itself: it stages, validates and
-    schedules. Pass -StartNow to begin enforcement immediately.
+    The task starts one minute after boot. A second trigger fires every five
+    minutes and starts the guardian only when it is not running.
+
+    The first install leaves the task disabled, so that nothing is enforced
+    before you say so. Pass -StartNow to start at once. Installing again over
+    an enabled task starts the new version.
+
+    An account with a password needs the 'Log on as a batch job' right. The
+    script checks for that and tells you how to grant it.
 
 .PARAMETER RootPath
     The common scan folder to protect.
 
 .PARAMETER Domain
-    NetBIOS domain. Defaults to this computer's domain.
+    Domain the folder names belong to. Defaults to the domain you are signed in
+    to, which is this computer when you use a local account.
 
 .PARAMETER ServiceAccount
     Account(s) needing FullControl everywhere, typically the scan platform's
@@ -30,28 +37,43 @@
 .PARAMETER BrowseGroup
     Optional group granted list-only rights on the root.
 
+.PARAMETER SharedFolder
+    Folders in the root that do not belong to one user, as 'name=GROUP' or just
+    'name'. See the help of ScanFolderAclGuardian.ps1.
+
 .PARAMETER RunAsUser
     Account the scheduled task runs as. Must be able to change permissions on
-    RootPath. Defaults to SYSTEM, which needs no stored password.
+    RootPath, also after the first sweep, so make it an administrator or list
+    it with -ServiceAccount as well. Defaults to SYSTEM, which needs no stored
+    password. A name ending in $ is a Group Managed Service Account, which
+    needs none either.
 
 .PARAMETER RunAsPassword
-    Password for RunAsUser. Omit for SYSTEM or for a Group Managed Service
-    Account. Prompted for securely if RunAsUser is set and this is not.
+    Password for RunAsUser. Prompted for when it is needed and not given.
 
 .PARAMETER InstallPath
-    Where the script and logs are placed.
+    Where the script, its logs and its state file are placed. An existing
+    folder may hold nothing else. Choose one below folders that only
+    administrators can change: whoever can rename a parent folder can swap the
+    script that the task runs.
 
 .PARAMETER TaskName
     Scheduled task name.
 
 .PARAMETER StartNow
-    Start the task as soon as it is registered.
+    Start enforcing as soon as the task is registered.
 
 .PARAMETER SkipDryRun
-    Skip the post-install dry-run preview.
+    Skip the dry run.
+
+.PARAMETER DotSourceOnly
+    Load the functions without executing. Used by the test suite.
 
 .EXAMPLE
     .\Install-ScanFolderGuardian.ps1 -RootPath 'D:\Scans' -ServiceAccount 'svc_scan_acl' -BrowseGroup 'Domain Users' -StartNow
+
+.EXAMPLE
+    .\Install-ScanFolderGuardian.ps1 -RootPath 'D:\Scans' -ServiceAccount 'svc_scan_acl' -SharedFolder 'Finance-Inbox=Finance Team', 'tmp'
 
 .NOTES
     Author : Anik Sarker Akash
@@ -59,20 +81,35 @@
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [Parameter(Mandatory)][string]$RootPath,
+    [Parameter()][string]$RootPath,
     [Parameter()][string]$Domain = $env:USERDOMAIN,
     [Parameter()][string[]]$ServiceAccount = @(),
     [Parameter()][string]$BrowseGroup = '',
+    [Parameter()][string[]]$SharedFolder = @(),
     [Parameter()][string]$RunAsUser = 'NT AUTHORITY\SYSTEM',
     [Parameter()][securestring]$RunAsPassword,
     [Parameter()][string]$InstallPath = 'C:\Program Files\ScanFolderAclGuardian',
     [Parameter()][string]$TaskName = 'ScanFolderAclGuardian',
     [Parameter()][switch]$StartNow,
-    [Parameter()][switch]$SkipDryRun
+    [Parameter()][switch]$SkipDryRun,
+    [Parameter()][switch]$DotSourceOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$SCRIPT_NAME = 'ScanFolderAclGuardian.ps1'
+$POWERSHELL = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+# Accounts that exist on every machine and have no password.
+$BUILT_IN_ACCOUNTS = @{
+    'NT AUTHORITY\SYSTEM'          = 'S-1-5-18'
+    'SYSTEM'                       = 'S-1-5-18'
+    'NT AUTHORITY\LOCAL SERVICE'   = 'S-1-5-19'
+    'LOCAL SERVICE'                = 'S-1-5-19'
+    'NT AUTHORITY\NETWORK SERVICE' = 'S-1-5-20'
+    'NETWORK SERVICE'              = 'S-1-5-20'
+}
 
 function Write-Step {
     param([string]$Message, [ValidateSet('OK', 'INFO', 'WARN', 'FAIL')][string]$Status = 'INFO')
@@ -85,11 +122,50 @@ function Write-Step {
     Write-Information -MessageData "$prefix $Message" -InformationAction Continue
 }
 
-$WELL_KNOWN_NO_PASSWORD = @(
-    'NT AUTHORITY\SYSTEM', 'SYSTEM',
-    'NT AUTHORITY\LOCAL SERVICE', 'LOCAL SERVICE',
-    'NT AUTHORITY\NETWORK SERVICE', 'NETWORK SERVICE'
-)
+# ---------------------------------------------------------------------------
+# Accounts
+# ---------------------------------------------------------------------------
+function Test-Elevated {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    return ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-AccountSid {
+    <#
+    .SYNOPSIS
+        The SID of an account. Throws when the name does not resolve.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Security.Principal.SecurityIdentifier])]
+    param([Parameter(Mandatory)][string]$Account)
+
+    if ($BUILT_IN_ACCOUNTS.ContainsKey($Account)) { return [System.Security.Principal.SecurityIdentifier]$BUILT_IN_ACCOUNTS[$Account] }
+    $name = $Account -replace '^\.\\', "$env:COMPUTERNAME\"
+    try {
+        return ([System.Security.Principal.NTAccount]$name).Translate([System.Security.Principal.SecurityIdentifier])
+    }
+    catch {
+        throw "Account '$Account' does not resolve to a SID. Check the name and the domain."
+    }
+}
+
+function Get-LogonKind {
+    <#
+    .SYNOPSIS
+        How the task logs on: 'ServiceAccount' for SYSTEM and the like,
+        'Managed' for a Group Managed Service Account, or 'Password'.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Account)
+
+    if ($BUILT_IN_ACCOUNTS.ContainsKey($Account)) { return 'ServiceAccount' }
+    if ($Account.EndsWith('$')) { return 'Managed' }
+    return 'Password'
+}
 
 function Test-BatchLogonRight {
     <#
@@ -105,8 +181,6 @@ function Test-BatchLogonRight {
     [OutputType([bool])]
     param([Parameter(Mandatory)][string]$Account)
 
-    if ($Account -in $WELL_KNOWN_NO_PASSWORD) { return $true }
-
     $tmp = Join-Path $env:TEMP "sfag-secpol-$([guid]::NewGuid().ToString('N')).inf"
     try {
         $null = & secedit.exe /export /areas USER_RIGHTS /cfg $tmp 2>&1
@@ -115,11 +189,7 @@ function Test-BatchLogonRight {
         $line = Select-String -Path $tmp -Pattern '^SeBatchLogonRight\s*=' -ErrorAction SilentlyContinue
         if (-not $line) { return $false }
 
-        $sid = try {
-            ([System.Security.Principal.NTAccount]$Account).Translate(
-                [System.Security.Principal.SecurityIdentifier]).Value
-        }
-        catch { $null }
+        $sid = try { (Get-AccountSid -Account $Account).Value } catch { $null }
 
         $granted = ($line.Line -split '=', 2)[1] -split ',' | ForEach-Object { $_.Trim().TrimStart('*') }
         foreach ($g in $granted) {
@@ -134,108 +204,219 @@ function Test-BatchLogonRight {
         return $true
     }
     finally {
-        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
     }
 }
 
 # ---------------------------------------------------------------------------
-Write-Information -MessageData "`nScan Folder ACL Guardian - installer`n" -InformationAction Continue
+# Running the guardian
+# ---------------------------------------------------------------------------
+function ConvertTo-QuotedArgument {
+    <#
+    .SYNOPSIS
+        Quotes a value for a Windows command line.
+    .DESCRIPTION
+        A backslash is an ordinary character, except in front of a quote. In
+        "D:\Scans\" the last one escapes the closing quote, and the rest of the
+        line becomes part of the path. Backslashes there have to be doubled.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
 
-# ----- 1. locate the source script -----
-$sourceScript = Join-Path (Split-Path $PSScriptRoot -Parent) 'src\ScanFolderAclGuardian.ps1'
-if (-not (Test-Path -LiteralPath $sourceScript)) {
-    throw "Cannot find the guardian script at '$sourceScript'. Run this installer from the repository's install\ directory."
+    return '"' + ($Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
 }
-Write-Step "Source script found: $sourceScript" 'OK'
 
-# ----- 2. validate the target -----
-if (-not (Test-Path -LiteralPath $RootPath)) {
-    throw "RootPath '$RootPath' does not exist. Create the scan folder first, or correct the path."
+function Get-GuardianArgument {
+    <#
+    .SYNOPSIS
+        The powershell.exe command line that runs the guardian. Settings
+        without a value are left out.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$ScriptPath,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Setting
+    )
+
+    $parts = @('-NoProfile -ExecutionPolicy Bypass -NonInteractive -File', (ConvertTo-QuotedArgument $ScriptPath))
+    foreach ($name in $Setting.Keys) {
+        if ($Setting[$name]) { $parts += "-$name", (ConvertTo-QuotedArgument $Setting[$name]) }
+    }
+    return $parts -join ' '
 }
-Write-Step "Scan root exists: $RootPath" 'OK'
 
-foreach ($svc in $ServiceAccount) {
-    if ([string]::IsNullOrWhiteSpace($svc)) { continue }
-    $qualified = if ($svc -match '[\\@]') { $svc } else { "$Domain\$svc" }
+function Invoke-WindowsPowerShell {
+    <#
+    .SYNOPSIS
+        Runs powershell.exe in this console and returns its exit code.
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)][string]$Argument)
+
+    $start = New-Object System.Diagnostics.ProcessStartInfo $POWERSHELL, $Argument
+    $start.UseShellExecute = $false
+    # Started from PowerShell 7, powershell.exe would load the modules of 7.
+    $start.EnvironmentVariables.Remove('PSModulePath')
+    $process = [System.Diagnostics.Process]::Start($start)
     try {
-        $null = ([System.Security.Principal.NTAccount]$qualified).Translate(
-            [System.Security.Principal.SecurityIdentifier])
-        Write-Step "Service account resolves: $qualified" 'OK'
+        $process.WaitForExit()
+        return $process.ExitCode
     }
-    catch {
-        throw "Service account '$qualified' does not resolve to a SID. Check the name and the domain."
+    finally { $process.Dispose() }
+}
+
+function Assert-GuardianDryRun {
+    <#
+    .SYNOPSIS
+        Runs the guardian as a dry run. Throws unless it really did a sweep.
+    .DESCRIPTION
+        Exit codes 0 to 2 are results: compliant, would change, has warnings.
+        But PowerShell also exits with 1 when it rejects a parameter, before
+        the guardian has run at all. Only a sweep writes the JSON summary, so
+        that has to be there too. The log and the summary go to a temporary
+        folder, because a monitor may be reading the real ones.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ScriptPath,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Setting
+    )
+
+    $temp = Join-Path ([System.IO.Path]::GetTempPath()) "sfag-check-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $temp -WhatIf:$false -Confirm:$false | Out-Null
+    try {
+        $preview = [ordered]@{}
+        foreach ($name in $Setting.Keys) { $preview[$name] = $Setting[$name] }
+        $preview['LogFile'] = Join-Path $temp 'check.log'
+        $preview['JsonSummaryPath'] = Join-Path $temp 'check.json'
+
+        $code = Invoke-WindowsPowerShell -Argument "$(Get-GuardianArgument -ScriptPath $ScriptPath -Setting $preview) -SweepOnly -DryRun"
+        if ($code -notin 0, 1, 2 -or -not (Test-Path -LiteralPath $preview['JsonSummaryPath'])) {
+            throw "The dry run failed (exit code $code). Fix the problems reported above and run this again. Nothing was installed or changed."
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue -WhatIf:$false -Confirm:$false
     }
 }
 
-# ----- 3. stage the files -----
-$logDir = Join-Path $InstallPath 'Logs'
-if ($PSCmdlet.ShouldProcess($InstallPath, 'Create install directory and copy script')) {
-    New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
-    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-    Copy-Item -LiteralPath $sourceScript -Destination $InstallPath -Force
-    Write-Step "Staged to $InstallPath" 'OK'
-}
-$installedScript = Join-Path $InstallPath 'ScanFolderAclGuardian.ps1'
-$logFile = Join-Path $logDir 'ScanFolderACL.log'
-$jsonFile = Join-Path $logDir 'last-sweep.json'
+# ---------------------------------------------------------------------------
+# The install folder
+# ---------------------------------------------------------------------------
+function Assert-InstallFolder {
+    <#
+    .SYNOPSIS
+        Throws unless a folder can be used for the guardian alone.
+    .DESCRIPTION
+        Its permissions are about to be replaced, with everything in it. On
+        C:\Tools or a drive root that would break other programs, and through a
+        link it would happen somewhere else.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
 
-# ----- 4. build the argument list -----
-$scriptArgs = @(
-    '-NoProfile'
-    '-ExecutionPolicy', 'Bypass'
-    '-NonInteractive'
-    '-File', "`"$installedScript`""
-    '-RootPath', "`"$RootPath`""
-    '-Domain', "`"$Domain`""
-    '-LogFile', "`"$logFile`""
-    '-JsonSummaryPath', "`"$jsonFile`""
-)
-foreach ($svc in $ServiceAccount) {
-    if (-not [string]::IsNullOrWhiteSpace($svc)) { $scriptArgs += @('-ServiceAccount', "`"$svc`"") }
-}
-if ($BrowseGroup) { $scriptArgs += @('-BrowseGroup', "`"$BrowseGroup`"") }
-$argString = $scriptArgs -join ' '
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $folder = Get-Item -LiteralPath $Path -Force
+    if (-not $folder.PSIsContainer) { throw "InstallPath '$Path' is a file." }
+    if ($folder.LinkType) { throw "InstallPath '$Path' is a link. Use a real folder." }
 
-# ----- 5. dry-run preview -----
-if (-not $SkipDryRun) {
-    Write-Information -MessageData "`n  Dry-run preview (nothing will be changed):`n" -InformationAction Continue
-    $dryArgs = @($argString, '-SweepOnly', '-DryRun') -join ' '
-    $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList $dryArgs -Wait -NoNewWindow -PassThru
-    if ($proc.ExitCode -eq 4) {
-        throw "Dry run failed preflight (exit 4). Fix the problems reported above before installing. Nothing was changed."
-    }
-    Write-Information -MessageData '' -InformationAction Continue
-}
+    $children = @(Get-ChildItem -LiteralPath $Path -Force)
+    $foreign = @($children | Where-Object { $_.Name -notin $SCRIPT_NAME, 'Logs', 'State' })
+    if ($foreign) { throw "InstallPath '$Path' holds other files ('$($foreign[0].Name)'). Use a folder of its own." }
 
-# ----- 6. permissions for the task account -----
-if ($RunAsUser -notin $WELL_KNOWN_NO_PASSWORD) {
-    if (-not (Test-BatchLogonRight -Account $RunAsUser)) {
-        Write-Step "$RunAsUser lacks 'Log on as a batch job'. The task will register but never start." 'WARN'
-        Write-Step "Grant it: secpol.msc > Local Policies > User Rights Assignment > Log on as a batch job" 'INFO'
-        Write-Step "or via Group Policy for a domain account." 'INFO'
-    }
-    else {
-        Write-Step "$RunAsUser holds 'Log on as a batch job'" 'OK'
-    }
-    if (-not $RunAsPassword) {
-        $RunAsPassword = Read-Host -AsSecureString "  Password for $RunAsUser"
+    # One level at a time, so that a link is never followed.
+    while ($children) {
+        $link = $children | Where-Object { $_.LinkType } | Select-Object -First 1
+        if ($link) { throw "'$($link.FullName)' is a link. Remove it first." }
+        $children = @($children | Where-Object { $_.PSIsContainer } | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Force })
     }
 }
 
-# ----- 7. register the scheduled task -----
-if ($PSCmdlet.ShouldProcess($TaskName, 'Register scheduled task')) {
-    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($existing) {
-        Write-Step "Task '$TaskName' already exists; replacing it." 'WARN'
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-    }
+function Invoke-AclTool {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string[]]$Argument)
 
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argString
-    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $null = & "$env:SystemRoot\System32\icacls.exe" @Argument
+    if ($LASTEXITCODE -ne 0) { throw "icacls $($Argument -join ' ') failed with exit code $LASTEXITCODE." }
+}
+
+function Protect-InstallFolder {
+    <#
+    .SYNOPSIS
+        Creates the install folder and lets only administrators write to it.
+    .DESCRIPTION
+        The task runs the script in it, normally as SYSTEM. A new folder
+        directly under C:\ can be changed by every signed-in user, who could
+        then run anything as SYSTEM. Whoever owns a file can change its
+        permissions, so the owners are replaced as well.
+
+        A task account other than SYSTEM has to write its log and state file.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$RunAsSid
+    )
+
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    Invoke-AclTool $Path, '/setowner', '*S-1-5-32-544', '/T', '/L', '/Q'
+
+    # In one write, so the folder is never open in between.
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($entry in @('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute')) {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    [System.Security.Principal.SecurityIdentifier]$entry[0], $entry[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    $info = [System.IO.DirectoryInfo]$Path
+    if ($PSVersionTable.PSVersion.Major -gt 5) { [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $acl) }
+    else { $info.SetAccessControl($acl) }
+
+    $writable = (Join-Path $Path 'Logs'), (Join-Path $Path 'State')
+    New-Item -ItemType Directory -Path $writable -Force | Out-Null
+    Invoke-AclTool "$Path\*", '/reset', '/T', '/L', '/Q'
+    if ($RunAsSid.Value -ne 'S-1-5-18') {
+        foreach ($folder in $writable) { Invoke-AclTool $folder, '/grant', "*$($RunAsSid.Value):(OI)(CI)M", '/Q' }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# The scheduled task
+# ---------------------------------------------------------------------------
+function Get-TaskDefinition {
+    <#
+    .SYNOPSIS
+        The parameters for Register-ScheduledTask.
+    .DESCRIPTION
+        Register-ScheduledTask has no -LogonType; that belongs to a principal.
+        A password cannot be given together with a principal, so an account
+        that has one is passed as -User and -Password instead.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)][string]$TaskName,
+        [Parameter(Mandatory)][string]$Argument,
+        [Parameter(Mandatory)][string]$RunAsUser,
+        [Parameter()][AllowNull()][securestring]$RunAsPassword,
+        [Parameter()][switch]$Disabled
+    )
+
+    # After a reboot, give the network a minute.
+    $boot = New-ScheduledTaskTrigger -AtStartup
+    $boot.Delay = 'PT1M'
+    # "Restart on failure" covers a task that could not be started. A guardian
+    # that started and then crashed or exited is not restarted by it. This
+    # trigger does that: every five minutes, for ever, and IgnoreNew makes it
+    # do nothing while the guardian is running. No -RepetitionDuration means no
+    # end.
+    $repeat = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)
 
     # ExecutionTimeLimit 0 = never kill it: this is a resident watcher, not a
-    # batch job. RestartInterval + RestartCount make the scheduler the
-    # supervisor, so a crash self-heals without anyone noticing.
+    # batch job.
     $settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries `
@@ -244,59 +425,208 @@ if ($PSCmdlet.ShouldProcess($TaskName, 'Register scheduled task')) {
         -RestartInterval (New-TimeSpan -Minutes 1) `
         -RestartCount 999 `
         -MultipleInstances IgnoreNew `
-        -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+        -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+        -Disable:$Disabled
 
-    $registerArgs = @{
+    $definition = @{
         TaskName    = $TaskName
-        Action      = $action
-        Trigger     = $trigger
+        TaskPath    = '\'
+        Action      = New-ScheduledTaskAction -Execute $POWERSHELL -Argument $Argument
+        Trigger     = @($boot, $repeat)
         Settings    = $settings
         Description = 'Keeps each per-user scan subfolder private to its owner. https://github.com/aniksarakash/scan-folder-acl-guardian'
-        RunLevel    = 'Highest'
-        User        = $RunAsUser
     }
-    if ($RunAsUser -in $WELL_KNOWN_NO_PASSWORD) {
-        $registerArgs['LogonType'] = 'ServiceAccount'
+    $kind = Get-LogonKind -Account $RunAsUser
+    if ($kind -eq 'Password') {
+        $definition['User'] = $RunAsUser
+        $definition['Password'] = (New-Object System.Net.NetworkCredential '', $RunAsPassword).Password
+        $definition['RunLevel'] = 'Highest'
     }
     else {
-        $registerArgs['LogonType'] = 'Password'
-        $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto(
-            [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($RunAsPassword))
-        $registerArgs['Password'] = $plain
+        # 'Password' without one is how a managed service account logs on:
+        # Windows fetches its password from the domain.
+        $logon = if ($kind -eq 'Managed') { 'Password' } else { 'ServiceAccount' }
+        $definition['Principal'] = New-ScheduledTaskPrincipal -UserId $RunAsUser -LogonType $logon -RunLevel Highest
     }
+    return $definition
+}
 
-    try {
-        Register-ScheduledTask @registerArgs | Out-Null
-        Write-Step "Scheduled task '$TaskName' registered (runs at boot as $RunAsUser)" 'OK'
-    }
-    finally {
-        # Do not leave the plaintext password in memory a moment longer than
-        # the API call needs it.
-        if (Get-Variable -Name plain -Scope Local -ErrorAction SilentlyContinue) {
-            Remove-Variable -Name plain -Force -ErrorAction SilentlyContinue
-        }
-        [System.GC]::Collect()
-    }
+function Wait-TaskStopped {
+    <#
+    .SYNOPSIS
+        Waits until a stopped task has really ended. Two guardians with
+        different settings would keep undoing each other's work.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$TaskName,
+        [Parameter()][int]$TimeoutSeconds = 30
+    )
 
-    if ($StartNow) {
-        Start-ScheduledTask -TaskName $TaskName
-        Write-Step "Task started. Enforcement is live." 'OK'
+    $waited = [System.Diagnostics.Stopwatch]::StartNew()
+    while ((Get-ScheduledTask -TaskName $TaskName -TaskPath '\').State -eq 'Running') {
+        if ($waited.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw "Task '$TaskName' did not stop within $TimeoutSeconds seconds." }
+        Start-Sleep -Milliseconds 500
     }
 }
 
-Write-Information -MessageData @"
+function Install-GuardianTask {
+    <#
+    .SYNOPSIS
+        Copies the script and registers the task, replacing an older one.
+    .DESCRIPTION
+        The old task is never deleted first. When anything fails, the old
+        script is put back and the old task is started again if it was running.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SourceScript,
+        [Parameter(Mandatory)][string]$InstalledScript,
+        [Parameter(Mandatory)][hashtable]$Definition,
+        [Parameter()][AllowNull()][object]$Existing
+    )
+
+    $name = $Definition['TaskName']
+    $wasRunning = $Existing -and $Existing.State -eq 'Running'
+    [byte[]]$oldScript = if (Test-Path -LiteralPath $InstalledScript) { [System.IO.File]::ReadAllBytes($InstalledScript) }
+    try {
+        Copy-Item -LiteralPath $SourceScript -Destination $InstalledScript -Force
+        if ($wasRunning) {
+            Stop-ScheduledTask -TaskName $name -TaskPath '\'
+            Wait-TaskStopped -TaskName $name
+        }
+        Register-ScheduledTask @Definition -Force | Out-Null
+    }
+    catch {
+        $problem = $_
+        try {
+            if ($oldScript) { [System.IO.File]::WriteAllBytes($InstalledScript, $oldScript) }
+            if ($wasRunning) {
+                Start-ScheduledTask -TaskName $name -TaskPath '\'
+                Write-Step "The new task could not be registered. The old one is running again." 'WARN'
+            }
+        }
+        catch {
+            Write-Step "The old task could not be put back: $($_.Exception.Message)" 'FAIL'
+        }
+        throw $problem
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+function Invoke-Install {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    if (-not (Test-Elevated)) { throw 'Run this installer from an elevated PowerShell (Run as administrator).' }
+    Write-Information -MessageData "`nScan Folder ACL Guardian - installer`n" -InformationAction Continue
+
+    # ----- 1. check everything, change nothing -----
+    $sourceScript = Join-Path (Split-Path $PSScriptRoot -Parent) "src\$SCRIPT_NAME"
+    if (-not (Test-Path -LiteralPath $sourceScript)) {
+        throw "Cannot find the guardian script at '$sourceScript'. Run this installer from the repository's install\ directory."
+    }
+    if (-not $RootPath) { throw 'Which folder should be protected? Pass -RootPath.' }
+    if (-not (Test-Path -LiteralPath $RootPath -PathType Container)) {
+        throw "RootPath '$RootPath' does not exist. Create the scan folder first, or correct the path."
+    }
+    Write-Step "Scan root exists: $RootPath" 'OK'
+
+    # The task starts in another directory, so relative paths must not survive.
+    $root = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($RootPath)
+    if ($root -ne [System.IO.Path]::GetPathRoot($root)) { $root = $root.TrimEnd('\') }
+    $target = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($InstallPath).TrimEnd('\')
+    Assert-InstallFolder -Path $target
+
+    $services = @($ServiceAccount -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $serviceSids = @(
+        foreach ($svc in $services) {
+            $qualified = if ($svc -match '[\\@]') { $svc } else { "$Domain\$svc" }
+            Get-AccountSid -Account $qualified
+            Write-Step "Service account resolves: $qualified" 'OK'
+        }
+    )
+    $runAsSid = Get-AccountSid -Account $RunAsUser
+    $kind = Get-LogonKind -Account $RunAsUser
+    if ($runAsSid.Value -ne 'S-1-5-18' -and $runAsSid -notin $serviceSids) {
+        Write-Step "$RunAsUser is not listed with -ServiceAccount. Unless it is an administrator, the first sweep takes away its access to the scan root." 'WARN'
+    }
+
+    $installedScript = Join-Path $target $SCRIPT_NAME
+    # powershell -File cannot pass a list, so each list is one string.
+    $setting = [ordered]@{
+        RootPath        = $root
+        Domain          = $Domain
+        ServiceAccount  = $services -join ','
+        BrowseGroup     = $BrowseGroup
+        SharedFolder    = $SharedFolder -join '|'
+        StateFile       = Join-Path $target 'State\ApprovedFolders.json'
+        LogFile         = Join-Path $target 'Logs\ScanFolderACL.log'
+        JsonSummaryPath = Join-Path $target 'Logs\last-sweep.json'
+    }
+    if (-not $SkipDryRun) {
+        Write-Information -MessageData "`n  Dry run (nothing will be changed):`n" -InformationAction Continue
+        Assert-GuardianDryRun -ScriptPath $sourceScript -Setting $setting
+        Write-Information -MessageData '' -InformationAction Continue
+    }
+
+    if ($kind -ne 'ServiceAccount') {
+        if (Test-BatchLogonRight -Account $RunAsUser) {
+            Write-Step "$RunAsUser holds 'Log on as a batch job'" 'OK'
+        }
+        else {
+            Write-Step "$RunAsUser lacks 'Log on as a batch job'. The task will register but never start." 'WARN'
+            Write-Step "Grant it: secpol.msc > Local Policies > User Rights Assignment > Log on as a batch job" 'INFO'
+            Write-Step "or via Group Policy for a domain account." 'INFO'
+        }
+    }
+
+    # ----- 2. install -----
+    if (-not $PSCmdlet.ShouldProcess($target, "Install the guardian and register scheduled task '$TaskName'")) { return }
+
+    $password = $RunAsPassword
+    if ($kind -eq 'Password' -and -not $password) { $password = Read-Host -AsSecureString "  Password for $RunAsUser" }
+
+    $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($existing) { Write-Step "Task '$TaskName' already exists; replacing it." 'WARN' }
+    # With its five-minute trigger, an enabled task starts by itself.
+    $start = $StartNow -or ($existing -and $existing.State -ne 'Disabled')
+    $argument = Get-GuardianArgument -ScriptPath $installedScript -Setting $setting
+    $definition = Get-TaskDefinition -TaskName $TaskName -Argument $argument -RunAsUser $RunAsUser -RunAsPassword $password -Disabled:(-not $start)
+
+    Protect-InstallFolder -Path $target -RunAsSid $runAsSid
+    Write-Step "Only administrators can write to $target" 'OK'
+    Install-GuardianTask -SourceScript $sourceScript -InstalledScript $installedScript -Definition $definition -Existing $existing
+    Write-Step "Scheduled task '$TaskName' registered (runs as $RunAsUser)" 'OK'
+
+    if ($start) {
+        Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
+        Write-Step 'Task started. The log shows its first sweep.' 'OK'
+    }
+    else {
+        Write-Step 'The task is disabled, so nothing is enforced yet. To begin:' 'WARN'
+        Write-Step "Enable-ScheduledTask -TaskName '$TaskName'; Start-ScheduledTask -TaskName '$TaskName'" 'INFO'
+    }
+
+    Write-Information -MessageData @"
 
 Installed.
 
   Script    $installedScript
-  Log       $logFile
-  JSON      $jsonFile
+  Log       $($setting['LogFile'])
+  JSON      $($setting['JsonSummaryPath'])
+  State     $($setting['StateFile'])
   Task      $TaskName
 
 Next:
   Get-ScheduledTask -TaskName '$TaskName'
-  Get-Content '$logFile' -Tail 20 -Wait
-  Get-Content '$jsonFile' | ConvertFrom-Json
+  Get-Content '$($setting['LogFile'])' -Tail 20 -Wait
+  Get-Content '$($setting['JsonSummaryPath'])' | ConvertFrom-Json
+
+To hand a quarantined folder to the person who has its name now (elevated):
+  powershell.exe $argument -ApproveFolder "NAME"
 
 Also recommended: enable Access-Based Enumeration on the SMB share so users
 stop seeing folders they cannot open.
@@ -304,3 +634,8 @@ stop seeing folders they cannot open.
   Set-SmbShare -Name '<share>' -FolderEnumerationMode AccessBased
 
 "@ -InformationAction Continue
+}
+
+# Dot-source guard, as in the guardian itself: the tests load the functions
+# without installing anything.
+if (-not $DotSourceOnly -and $MyInvocation.InvocationName -ne '.') { Invoke-Install }
