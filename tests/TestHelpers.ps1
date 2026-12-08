@@ -79,6 +79,7 @@ function Remove-TestRoot {
         Set-TestAcl -Path $child.FullName -Allow $script:MySid
     }
     Remove-Item -LiteralPath $Path -Recurse -Force
+    Remove-Item -LiteralPath "$Path-state" -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 function Set-GuardianContext {
@@ -97,6 +98,7 @@ function Set-GuardianContext {
     $script:IsDryRun = [bool]$DryRun
     $script:UserRights = 'Modify'
     $script:UserRightsValue = [System.Security.AccessControl.FileSystemRights]'Modify'
+    $script:StatePath = "$Root-state\ApprovedFolders.json"
     $script:LogPath = $LogPath
     $script:JsonPath = $JsonPath
     $script:MaxLogSize = 10

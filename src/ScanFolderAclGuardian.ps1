@@ -180,6 +180,8 @@ $USE_ACL_EXTENSIONS = -not [System.IO.DirectoryInfo].GetMethod(
 if (-not ('ScanFolderGuardian.Native' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
@@ -211,6 +213,17 @@ namespace ScanFolderGuardian
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool LookupAccountSid(string system, byte[] sid, StringBuilder name, ref int nameSize,
             StringBuilder domain, ref int domainSize, out int use);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool MoveFileEx(string from, string to, int flags);
+
+        // An atomic rename over an existing file. File.Replace is not one: for
+        // a moment there is no file, and no file means no records.
+        public static void ReplaceFile(string from, string to)
+        {
+            if (!MoveFileEx(from, to, 1 | 8))  // replace existing, write through
+                throw new IOException("Cannot replace '" + to + "': " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+        }
 
         public static Account FindName(string name)
         {
@@ -455,6 +468,123 @@ function Resolve-PrincipalName {
     if ($Name -match '[\\@]') { return $Name }
     if ([string]::IsNullOrWhiteSpace($DomainName)) { return $Name }
     return "$DomainName\$Name"
+}
+
+# ---------------------------------------------------------------------------
+# State: which account each folder was approved for
+# ---------------------------------------------------------------------------
+function Invoke-WithRetry {
+    <#
+    .SYNOPSIS
+        Runs an action again while another process has the file open.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][scriptblock]$Action,
+        [Parameter()][int]$TimeoutSeconds = 10
+    )
+
+    $waited = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try { return & $Action }
+        catch [System.IO.IOException] {
+            if ($waited.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
+
+function Read-FolderState {
+    <#
+    .SYNOPSIS
+        Reads the state file into a table of folder path to record.
+    .DESCRIPTION
+        A username is unique only at one moment. When a leaver's name is given
+        to somebody new, the name alone says the old folder is theirs, so the
+        SID each folder was first enforced for is kept here. A record holds:
+
+          sid          the approved account
+          quarantined  locked until an administrator approves the folder
+          missing      the name had already stopped resolving at the last sweep
+
+        No file means no records. A file that cannot be read or understood
+        throws: guessing would undo every quarantine in it.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+
+    $state = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $text = Invoke-WithRetry {
+        try {
+            $file = [System.IO.File]::Open($script:StatePath, 'Open', 'Read', 'ReadWrite, Delete')
+        }
+        catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { return $null }
+        $reader = New-Object System.IO.StreamReader $file
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    }
+    if ($null -eq $text) { return $state }
+
+    try {
+        foreach ($r in ($text | ConvertFrom-Json).folders) {
+            $sid = if ($r.sid) { ([System.Security.Principal.SecurityIdentifier]$r.sid).Value } else { $null }
+            if (-not $r.path -or -not ($sid -or $r.quarantined)) { throw 'a record is incomplete.' }
+            $state[$r.path] = New-FolderRecord -Path $r.path -Sid $sid -Missing:$r.missing
+        }
+    }
+    catch {
+        throw "State file '$($script:StatePath)' is damaged: $($_.Exception.Message) Restore it from a backup, or delete it to start again from the permissions on disk."
+    }
+    return $state
+}
+
+function New-FolderRecord {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Constructs an in-memory object.')]
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter()][AllowNull()][AllowEmptyString()][string]$Sid,
+        [Parameter()][switch]$Missing
+    )
+    return [PSCustomObject]@{ path = $Path; sid = $Sid; quarantined = (-not $Sid); missing = [bool]$Missing }
+}
+
+function Update-FolderState {
+    <#
+    .SYNOPSIS
+        Changes the state file. The script block gets the current table and
+        edits it in place. A dry run writes nothing.
+    .DESCRIPTION
+        An approval is made by a second process while the resident one keeps
+        sweeping. So the file is read again under an exclusive lock, and then
+        replaced in one step.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][scriptblock]$Change)
+
+    if ($script:IsDryRun) { return }
+    if (-not $PSCmdlet.ShouldProcess($script:StatePath, 'Update state file')) { return }
+
+    [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($script:StatePath)) | Out-Null
+    $lock = Invoke-WithRetry { [System.IO.File]::Open("$($script:StatePath).lock", 'OpenOrCreate', 'ReadWrite', 'None') }
+    try {
+        $state = Read-FolderState
+        & $Change $state
+        $json = [ordered]@{ folders = @($state.Values | Sort-Object -Property path) } | ConvertTo-Json -Depth 3
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+
+        $temp = "$($script:StatePath).tmp"
+        $file = [System.IO.File]::Create($temp)
+        try {
+            $file.Write($bytes, 0, $bytes.Length)
+            $file.Flush($true)
+        }
+        finally { $file.Dispose() }
+        Invoke-WithRetry { [ScanFolderGuardian.Native]::ReplaceFile($temp, $script:StatePath) }
+    }
+    finally { $lock.Dispose() }
 }
 
 # ---------------------------------------------------------------------------

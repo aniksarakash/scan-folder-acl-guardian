@@ -3,6 +3,7 @@
 # they must never reach a public repository.
 # ---------------------------------------------------------------------------
 Logs/
+State/
 *.log
 *.json.tmp
 
