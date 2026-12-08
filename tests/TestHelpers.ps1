@@ -45,6 +45,40 @@ function Set-TestAcl {
     else { $info.SetAccessControl($acl) }
 }
 
+if (-not ('ScanFolderGuardian.OddFolder' -as [type])) {
+    Add-Type -Namespace ScanFolderGuardian -Name OddFolder -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool CreateDirectory(string path, IntPtr security);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool RemoveDirectory(string path);
+'@
+}
+
+function New-OddFolder {
+    <# A folder whose name ends in a space or a dot, which an ordinary path cannot reach. #>
+    param([string]$Name)
+    if (-not [ScanFolderGuardian.OddFolder]::CreateDirectory("\\?\$($script:root)\$Name", [IntPtr]::Zero)) { throw "Cannot create '$Name'." }
+}
+
+function Add-ObjectAce {
+    <#
+        Adds an object entry (Full Control, inheritable) to a folder. Windows
+        honours it like any other Allow entry. GetAccessRules leaves it out.
+    #>
+    param([string]$Path, [System.Security.Principal.SecurityIdentifier]$Sid)
+    $acl = Get-Acl -LiteralPath $Path
+    $old = (New-Object System.Security.AccessControl.RawSecurityDescriptor $acl.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl
+    $new = New-Object System.Security.AccessControl.RawAcl 4, ($old.Count + 1)
+    foreach ($ace in $old) { $new.InsertAce($new.Count, $ace) }
+    $new.InsertAce($new.Count, (New-Object System.Security.AccessControl.ObjectAce(
+                'ContainerInherit, ObjectInherit', 'AccessAllowed', 0x1F01FF, $Sid, 'None', [guid]::Empty, [guid]::Empty, $false, $null)))
+    $descriptor = New-Object System.Security.AccessControl.RawSecurityDescriptor(
+        'DiscretionaryAclPresent, DiscretionaryAclProtected, SelfRelative', $null, $null, $null, $new)
+    $bytes = New-Object byte[] $descriptor.BinaryLength
+    $descriptor.GetBinaryForm($bytes, 0)
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorBinaryForm($bytes, 'Access')
+    Set-DirectoryAcl -Path $Path -Acl $acl
+}
+
 function New-TestFolder {
     param([string]$Name, [System.Security.Principal.SecurityIdentifier[]]$Allow = @(), [switch]$Protected)
     $p = Join-Path $script:root $Name
@@ -74,6 +108,9 @@ function Remove-TestRoot {
     # current user owns them, or is an administrator. Links go first, and only
     # the link: a recursive delete in 5.1 walks through a junction.
     Set-TestAcl -Path $Path -Allow $script:MySid
+    foreach ($name in ([System.IO.DirectoryInfo]$Path).GetDirectories() | ForEach-Object { $_.Name } | Where-Object { $_ -match '[ .]$' }) {
+        [ScanFolderGuardian.OddFolder]::RemoveDirectory("\\?\$Path\$name") | Out-Null
+    }
     foreach ($child in ([System.IO.DirectoryInfo]$Path).GetDirectories()) {
         if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { [System.IO.Directory]::Delete($child.FullName); continue }
         Set-TestAcl -Path $child.FullName -Allow $script:MySid

@@ -784,6 +784,21 @@ function Get-DesiredAceSet {
     return , $unique
 }
 
+function Get-RawAce {
+    <#
+    .SYNOPSIS
+        Every ACE of a folder as Windows stores it.
+    .DESCRIPTION
+        GetAccessRules leaves out object ACEs. They are meant for Active
+        Directory, but on a folder Windows honours one like any other entry.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Security.AccessControl.DirectorySecurity]$Acl)
+
+    $descriptor = New-Object System.Security.AccessControl.RawSecurityDescriptor $Acl.GetSecurityDescriptorBinaryForm(), 0
+    foreach ($ace in $descriptor.DiscretionaryAcl) { $ace }
+}
+
 function Test-AclMatchesDesired {
     <#
     .SYNOPSIS
@@ -794,8 +809,8 @@ function Test-AclMatchesDesired {
         as 'Modify, Synchronize'. A string comparison would mark every folder
         permanently non-compliant and rewrite it on every sweep, forever.
 
-        A folder passes only when inheritance is disabled, there are no Deny
-        ACEs, the SIDs match exactly with no extras, and every ACE carries
+        A folder passes only when inheritance is disabled, there is nothing
+        but plain Allow ACEs, the SIDs match exactly with no extras, and every ACE carries
         exactly the intended rights and flags. "At least the intended rights"
         is not enough: it accepts a user raised from Modify to Full Control.
     #>
@@ -807,9 +822,9 @@ function Test-AclMatchesDesired {
     )
 
     if (-not $Acl.AreAccessRulesProtected) { return $false }
+    if (Get-RawAce -Acl $Acl | Where-Object { $_.AceType -ne 'AccessAllowed' }) { return $false }
 
     $actual = @($Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-    if ($actual | Where-Object { $_.AccessControlType -eq 'Deny' }) { return $false }
     if ($actual.Count -ne $DesiredAces.Count) { return $false }
 
     foreach ($want in $DesiredAces) {
@@ -1106,6 +1121,12 @@ function Get-FolderVerdict {
         return New-FolderVerdict -Path $Path -Status 'warned' -DesiredAces $adminOnly `
             -Message "'$Path' is not a user account AND was exposed to a broad group. Locked to administrators only. Review manually; list a shared folder with -SharedFolder '$name=GROUP'." `
             -DryMessage "would lock '$Path' to administrators only: it is not a user account, yet its ACL grants a broad group."
+    }
+    # What GetAccessRules leaves out is not in $grants.
+    if (Get-RawAce -Acl $Acl | Where-Object { $_ -isnot [System.Security.AccessControl.CommonAce] -and -not ($inheritedGoes -and $_.IsInherited) }) {
+        return New-FolderVerdict -Path $Path -Status 'warned' -DesiredAces $adminOnly `
+            -Message "'$Path' is not a user account AND had an object entry, which the usual tools do not show. Locked to administrators only. Review manually; list a shared folder with -SharedFolder '$name=GROUP'." `
+            -DryMessage "would lock '$Path' to administrators only: it is not a user account, yet its ACL has an object entry, which the usual tools do not show."
     }
     $losing = Get-LiveName -Grants $leaving
     if ($losing) {

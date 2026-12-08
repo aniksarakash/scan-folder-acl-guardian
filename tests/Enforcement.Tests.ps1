@@ -75,6 +75,22 @@ Describe 'Who a folder is opened to' {
         $mine.FileSystemRights.ToString() | Should -Be 'Modify, Synchronize'
     }
 
+    It 'removes an object entry, which .NET does not list, from a folder and from the root' {
+        $f = New-TestFolder $script:MyLeaf
+        Invoke-Sweep -Reason 'startup' | Out-Null
+        Add-ObjectAce -Path $f -Sid $script:Everyone
+        Add-ObjectAce -Path $script:root -Sid $script:Everyone
+        Get-AllowSid $f | Should -Be (Join-Sid $script:MySid)
+        (Get-Acl -LiteralPath $f).Sddl | Should -Match '\(OA;'
+
+        (Invoke-Sweep -Reason 'fallback').Counts['fixed'] | Should -Be 2
+
+        (Get-Acl -LiteralPath $f).Sddl | Should -Not -Match '\(OA;'
+        (Get-Acl -LiteralPath $script:root).Sddl | Should -Not -Match '\(OA;'
+        Invoke-Sweep -Reason 'fallback' | Out-Null
+        (Get-Summary).compliant | Should -BeTrue
+    }
+
     It 'takes a folder back from an owner who is not an administrator' -Skip:(-not $script:elevated) {
         $f = New-TestFolder $script:MyLeaf
         Invoke-Sweep -Reason 'startup' | Out-Null
@@ -197,6 +213,18 @@ Describe 'A folder that is not a user account' {
         $f = New-TestFolder 'old-transfers' -Allow 'S-1-5-32-544', $script:Everyone -Protected
 
         (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 1
+        Get-AllowSid $f | Should -Be (Join-Sid)
+        (Invoke-Sweep -Reason 'fallback').Counts['skipped'] | Should -Be 1
+        (Get-Summary).compliant | Should -BeTrue
+    }
+
+    It 'is locked and warned about once when it has an object entry' {
+        $f = New-TestFolder 'old-transfers' -Allow 'S-1-5-18', 'S-1-5-32-544', $script:MySid -Protected
+        Set-ManagedAcl -Path $f -DesiredAces (Get-DesiredAceSet -FullControlSids $script:AdminSids)
+        Add-ObjectAce -Path $f -Sid $script:Everyone
+
+        (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 1
+        (Get-Acl -LiteralPath $f).Sddl | Should -Not -Match '\(OA;'
         Get-AllowSid $f | Should -Be (Join-Sid)
         (Invoke-Sweep -Reason 'fallback').Counts['skipped'] | Should -Be 1
         (Get-Summary).compliant | Should -BeTrue
