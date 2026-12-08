@@ -63,6 +63,14 @@
     Must be outside RootPath. Defaults to
     <script directory>\State\ApprovedFolders.json.
 
+.PARAMETER ApproveFolder
+    Names of folders to hand to the account that has the name now, after the
+    guardian locked them because they used to be somebody else's. Check the
+    contents first: the account gets everything in the folder. Runs once and
+    exits; a resident guardian picks the approval up by itself. Use the same
+    RootPath, Domain, ServiceAccount and StateFile as the resident one. Several
+    names can also be given as one string separated by '|'.
+
 .PARAMETER UserRights
     Rights granted to the folder's owning user. Modify (default) lets the user
     read, add and delete their own scans without changing permissions.
@@ -112,6 +120,11 @@
 
     Resident enforcement, the shape used in production.
 
+.EXAMPLE
+    .\ScanFolderAclGuardian.ps1 -RootPath 'D:\Scans' -Domain 'CONTOSO' -ServiceAccount 'svc_scan_acl' -ApproveFolder 'j.doe'
+
+    Gives a locked folder to the person who is j.doe today.
+
 .OUTPUTS
     Exit codes:
         0  already compliant, nothing changed
@@ -133,6 +146,7 @@ param(
     [Parameter()][string]$BrowseGroup = '',
     [Parameter()][string[]]$SharedFolder = @(),
     [Parameter()][string]$StateFile,
+    [Parameter()][string[]]$ApproveFolder = @(),
     [Parameter()][ValidateSet('Modify', 'FullControl', 'ReadAndExecute')]
     [string]$UserRights = 'Modify',
     [Parameter()][string]$LogFile,
@@ -1219,6 +1233,47 @@ function Set-UserFolderAcl {
     }
 }
 
+function Approve-Folder {
+    <#
+    .SYNOPSIS
+        Records that a folder belongs to the account that has its name now, and
+        enforces it. Returns the exit code.
+    .DESCRIPTION
+        All or nothing: one wrong name and no folder is approved.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([int])]
+    param([Parameter(Mandatory)][string[]]$Name)
+
+    $counts = @{ unchanged = 0; fixed = 0; skipped = 0; warned = 0; error = 0 }
+    $records = @()
+    try {
+        $children = @(Get-ChildItem -LiteralPath $script:Root -Directory -Force -ErrorAction Stop)
+        foreach ($n in $Name) {
+            $folder = $children | Where-Object { $_.Name -eq $n }
+            if (-not $folder) { throw "there is no folder '$n' in '$($script:Root)'." }
+            if (Test-IsLink -Folder $folder) { throw "'$n' is a link." }
+            if ($script:SharedFolders.ContainsKey($n)) { throw "'$n' is listed with -SharedFolder." }
+            $account = Find-Account -Name "$($script:DomainName)\$($folder.Name)"
+            if (-not $account.IsUser) { throw "'$($script:DomainName)\$n' is not a user account (Windows error $($account.Error))." }
+            $records += New-FolderRecord -Path ([System.IO.Path]::Combine($script:Root, $folder.Name)) -Sid $account.Sid
+        }
+        Update-FolderState { param($state) foreach ($r in $records) { $state[$r.path] = $r } }
+    }
+    catch {
+        Write-GuardianLog -Level 'ERROR' -Message "-ApproveFolder: $($_.Exception.Message) Nothing was approved."
+        return $EXIT_PREFLIGHT
+    }
+
+    foreach ($r in $records) {
+        $what = "'$($r.path)' for $($script:DomainName)\$([System.IO.Path]::GetFileName($r.path)) ($($r.sid))."
+        if ($script:IsDryRun) { Write-GuardianLog -Level 'DRY-RUN' -Message "would approve $what"; continue }
+        Write-GuardianLog "Approved $what"
+        $counts[(Set-UserFolderAcl -FolderPath $r.path)]++
+    }
+    return Get-ExitCode -Summary ([PSCustomObject]@{ Counts = $counts; RootFailed = $false; Aborted = $false })
+}
+
 function Set-RootAcl {
     <#
     .SYNOPSIS
@@ -1796,7 +1851,8 @@ function Invoke-Main {
         return $EXIT_PREFLIGHT
     }
 
-    $mode = if ($script:IsDryRun) { 'DRY-RUN' } elseif ($SweepOnly) { 'sweep-only' } else { 'resident' }
+    $approve = @($ApproveFolder -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $mode = if ($script:IsDryRun) { 'DRY-RUN' } elseif ($approve) { 'approve' } elseif ($SweepOnly) { 'sweep-only' } else { 'resident' }
     Write-GuardianLog "=== Scan Folder ACL Guardian starting: mode=$mode root='$($script:Root)' domain='$Domain' ==="
 
     # ----- preflight -----
@@ -1819,6 +1875,8 @@ function Invoke-Main {
     foreach ($name in $sharedGroups.Keys) {
         $script:SharedFolders[$name] = if ($sharedGroups[$name]) { Get-RequiredSid $sharedGroups[$name] } else { $null }
     }
+
+    if ($approve) { return Approve-Folder -Name $approve }
 
     # ----- startup sweep -----
     $summary = Invoke-Sweep -Reason 'startup'

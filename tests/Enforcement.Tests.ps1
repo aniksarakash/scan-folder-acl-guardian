@@ -494,3 +494,75 @@ Describe 'When account lookups cannot be trusted' {
         Get-DomainProblem -DomainName 'contoso.com' | Should -Be ''
     }
 }
+
+Describe 'The script as a process' {
+    BeforeAll {
+        function Invoke-Guardian {
+            <#
+                Runs the real script once, in this PowerShell edition. Always a
+                temp root, -SweepOnly, and its own state file and log.
+            #>
+            param([string[]]$With = @())
+            $fixed = '-RootPath', $script:root, '-SweepOnly', '-StateFile', $script:StatePath, '-LogFile', $script:logFile,
+            '-JsonSummaryPath', $script:jsonFile, '-Domain', $script:MyDomain, '-BrowseGroup', $script:Me, '-Force'
+            & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $script:ScriptPath @fixed @With | Out-Null
+            return $LASTEXITCODE
+        }
+        $script:ScriptPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'src\ScanFolderAclGuardian.ps1'
+    }
+    BeforeEach { Initialize-Scenario }
+    AfterEach {
+        Remove-TestRoot $script:root
+        Remove-TestRoot $script:out
+    }
+
+    It 'approves a quarantined folder from another process' {
+        $f = New-TestFolder $script:MyLeaf -Allow 'S-1-5-32-544', $script:DeadSid -Protected
+        Invoke-Sweep -Reason 'startup' | Out-Null
+        Get-AllowSid $f | Should -Be (Join-Sid)
+
+        Invoke-Guardian '-ApproveFolder', $script:MyLeaf | Should -Be 1
+
+        Get-AllowSid $f | Should -Be (Join-Sid $script:MySid)
+        (Invoke-Sweep -Reason 'fallback').Counts['unchanged'] | Should -Be 1
+        (Get-Summary).compliant | Should -BeTrue
+    }
+
+    It 'approves nothing when one of the names is wrong' {
+        $f = New-TestFolder $script:MyLeaf -Allow 'S-1-5-32-544', $script:DeadSid -Protected
+        New-TestFolder 'dept' | Out-Null
+        Invoke-Sweep -Reason 'startup' | Out-Null
+
+        foreach ($bad in 'dept', 'nope', '..') {
+            Invoke-Guardian '-ApproveFolder', "$($script:MyLeaf)|$bad" | Should -Be 4
+        }
+        Get-AllowSid $f | Should -Be (Join-Sid)
+        (Read-FolderState)[$f].quarantined | Should -BeTrue
+    }
+
+    It 'takes lists as one string, then settles' {
+        New-TestFolder $script:MyLeaf | Out-Null
+        $inbox = New-TestFolder 'dept inbox'
+        $temp = New-TestFolder 'tmp'
+        $lists = '-SharedFolder', 'dept inbox=BUILTIN\Users|tmp', '-ServiceAccount', 'NT AUTHORITY\LOCAL SERVICE,NT AUTHORITY\NETWORK SERVICE'
+        $services = 'S-1-5-19', 'S-1-5-20'
+
+        Invoke-Guardian $lists | Should -Be 1
+        Get-AllowSid $inbox | Should -Be (Join-Sid ($services + 'S-1-5-32-545'))
+        Get-AllowSid $temp | Should -Be (Join-Sid $services)
+        Invoke-Guardian $lists | Should -Be 0
+        (Get-Summary).compliant | Should -BeTrue
+    }
+
+    It 'exits with 4 and changes nothing for <label>' -ForEach @(
+        @{ label = 'a wrong domain'; with = '-Domain', 'NOSUCHDOMAIN' }
+        @{ label = 'an unknown shared folder group'; with = '-SharedFolder', 'dept=NOSUCH\ghosts' }
+        @{ label = 'a folder listed twice'; with = '-SharedFolder', 'a|a' }
+    ) {
+        $f = New-TestFolder $script:MyLeaf
+        $fixed = '-RootPath', $script:root, '-SweepOnly', '-StateFile', $script:StatePath, '-LogFile', $script:logFile, '-Force'
+        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $script:ScriptPath @fixed @with | Out-Null
+        $LASTEXITCODE | Should -Be 4
+        (Get-Acl -LiteralPath $f).AreAccessRulesProtected | Should -BeFalse
+    }
+}
