@@ -91,7 +91,8 @@ function Set-GuardianContext {
         [string]$LogPath = '',
         [string]$JsonPath = '',
         [System.Security.Principal.SecurityIdentifier[]]$ServiceSid = @(),
-        [System.Security.Principal.SecurityIdentifier]$BrowseSid
+        [System.Security.Principal.SecurityIdentifier]$BrowseSid,
+        [hashtable]$SharedFolders = @{}
     )
     $script:Root = $Root
     $script:DomainName = $DomainName
@@ -107,4 +108,5 @@ function Set-GuardianContext {
     $script:BrowsePrincipal = ''
     $script:AdminSids = [System.Security.Principal.SecurityIdentifier[]]@('S-1-5-18', 'S-1-5-32-544') + $ServiceSid
     $script:BrowseSid = $BrowseSid
+    $script:SharedFolders = $SharedFolders
 }

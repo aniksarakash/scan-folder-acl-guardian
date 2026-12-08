@@ -11,5 +11,6 @@
   "errors": 0,
   "dryRun": false,
   "rootFailed": false,
+  "aborted": false,
   "compliant": true
 }

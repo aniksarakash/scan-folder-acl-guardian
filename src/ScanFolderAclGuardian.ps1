@@ -18,10 +18,13 @@
       * Periodic fallback sweep, so a dropped filesystem event self-heals.
       * Idempotent: a folder already in the desired state is neither rewritten
         nor logged, so the log records real events only.
-      * Fail-safe: a folder whose name does not resolve to an AD account is
-        never guessed at. It is left alone (it can only have inherited the
-        already-restrictive root ACL) unless its own ACL grants a broad group,
-        in which case it is locked to administrators and flagged for review.
+      * Fail-safe: a folder whose name is not a user account is never guessed
+        at. If a broad group can read it, it is locked to administrators and
+        flagged for review. If anybody else can, it is flagged and left alone.
+        Shared folders are listed with -SharedFolder.
+      * A reused username does not inherit a leaver's scans: the SID a folder
+        was first enforced for is remembered, and a folder that was somebody
+        else's is locked to administrators until a person approves it.
 
     Desired state per user subfolder (inheritance disabled, no inherited ACEs):
         SYSTEM                  FullControl
@@ -47,6 +50,18 @@
     Optional group granted list-only rights on the root (not inherited) so users
     can open the share at all. Pair with Access-Based Enumeration on the SMB
     share so subfolders a user cannot access are hidden from them.
+
+.PARAMETER SharedFolder
+    Folders in the root that do not belong to one user. 'name=GROUP' gives the
+    group Modify. Just 'name' keeps the folder to administrators and service
+    accounts, for a scan platform's own temp folders. A listed folder wins over
+    a user account with the same name. Several entries can also be given as one
+    string separated by '|', which is the only form 'powershell -File' can pass.
+
+.PARAMETER StateFile
+    Where the guardian remembers which account each folder was approved for.
+    Must be outside RootPath. Defaults to
+    <script directory>\State\ApprovedFolders.json.
 
 .PARAMETER UserRights
     Rights granted to the folder's owning user. Modify (default) lets the user
@@ -116,6 +131,8 @@ param(
     [Parameter()][string]$Domain = $env:USERDOMAIN,
     [Parameter()][string[]]$ServiceAccount = @(),
     [Parameter()][string]$BrowseGroup = '',
+    [Parameter()][string[]]$SharedFolder = @(),
+    [Parameter()][string]$StateFile,
     [Parameter()][ValidateSet('Modify', 'FullControl', 'ReadAndExecute')]
     [string]$UserRights = 'Modify',
     [Parameter()][string]$LogFile,
@@ -223,6 +240,34 @@ namespace ScanFolderGuardian
         {
             if (!MoveFileEx(from, to, 1 | 8))  // replace existing, write through
                 throw new IOException("Cannot replace '" + to + "': " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
+        struct FindData
+        {
+            public uint Attributes;
+            public long Created, Accessed, Written;
+            public uint SizeHigh, SizeLow, ReparseTag, Reserved;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string ShortName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr FindFirstFile(string path, out FindData data);
+
+        [DllImport("kernel32.dll")]
+        static extern bool FindClose(IntPtr handle);
+
+        // Reads the tag from the parent's listing, so it also works on a link
+        // whose own ACL shuts this process out.
+        public static bool HasLinkTag(string path)
+        {
+            FindData data;
+            IntPtr handle = FindFirstFile(path, out data);
+            if (handle == new IntPtr(-1)) return false;
+            FindClose(handle);
+            return (data.Attributes & 0x400) != 0 &&
+                (data.ReparseTag == 0xA0000003 || data.ReparseTag == 0xA000000C);  // junction, symbolic link
         }
 
         public static Account FindName(string name)
@@ -452,6 +497,37 @@ function Get-RequiredSid {
     return $sid
 }
 
+function ConvertTo-SharedFolderMap {
+    <#
+    .SYNOPSIS
+        Parses -SharedFolder into a table of folder name to group name, which
+        is empty for a folder only administrators use.
+    .DESCRIPTION
+        One string can hold several entries separated by '|', because
+        powershell -File cannot pass a list, and '|' is illegal in a folder
+        name. An '=' is legal, so the last one counts: 'a=b=' is the folder
+        'a=b' without a group.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Value,
+        [Parameter()][AllowEmptyString()][string]$DomainName = ''
+    )
+
+    $map = @{}
+    foreach ($entry in ($Value -split '\|')) {
+        if (-not $entry.Trim()) { continue }
+        $cut = $entry.LastIndexOf('=')
+        $name = if ($cut -ge 0) { $entry.Substring(0, $cut).Trim() } else { $entry.Trim() }
+        $group = if ($cut -ge 0) { $entry.Substring($cut + 1).Trim() } else { '' }
+        if (-not $name -or $name -match '[\\/:]') { throw "-SharedFolder '$entry' does not start with a folder name." }
+        if ($map.ContainsKey($name)) { throw "-SharedFolder lists '$name' twice." }
+        $map[$name] = if ($group) { Resolve-PrincipalName -Name $group -DomainName $DomainName } else { '' }
+    }
+    return $map
+}
+
 function Resolve-PrincipalName {
     <#
     .SYNOPSIS
@@ -678,22 +754,6 @@ function Test-AclMatchesDesired {
     return $true
 }
 
-function Test-HasBroadAccess {
-    <#
-    .SYNOPSIS
-        True when an ACL grants a wide audience: the exact condition this script
-        exists to eliminate.
-    #>
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param([Parameter(Mandatory)][System.Security.AccessControl.DirectorySecurity]$Acl)
-
-    $broad = $Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
-        $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -match $BROAD_SID_PATTERN
-    }
-    return [bool]$broad
-}
-
 function Set-DirectoryAcl {
     <#
     .SYNOPSIS
@@ -756,39 +816,338 @@ function Set-ManagedAcl {
 }
 
 # ---------------------------------------------------------------------------
-# Enforcement
+# Enforcement: deciding
 # ---------------------------------------------------------------------------
+function New-FolderVerdict {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Constructs an in-memory object.')]
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateSet('unchanged', 'fixed', 'skipped', 'warned', 'error')][string]$Status,
+        [Parameter()][string]$Message = '',
+        # What a dry run says when there is something to write.
+        [Parameter()][string]$DryMessage = '',
+        # The ACEs to write, or nothing when the folder is left as it is.
+        [Parameter()][AllowNull()][object[]]$DesiredAces
+    )
+    return [PSCustomObject]@{
+        Path = $Path; Status = $Status; Message = $Message; DryMessage = $DryMessage; DesiredAces = $DesiredAces
+        # A state record to add, and whether the name is a user account. $null
+        # when that was not asked: a link, or a listed shared folder.
+        Record = $null; Resolved = $null
+    }
+}
+
+function Get-ConflictReason {
+    <#
+    .SYNOPSIS
+        Why a folder must not simply be given to the account with its name, or
+        an empty string when there is no reason.
+    .DESCRIPTION
+        With a record, the SID in it decides. Without one, the folder's own
+        entries do: somebody else's account, or a deleted one, on a folder the
+        name's owner has no entry on. A folder already locked to administrators
+        counts as well, because that is what a quarantine looks like after the
+        state file is lost. Inherited entries say nothing about ownership.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$Sid,
+        [Parameter(Mandatory)][bool]$Protected,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Grants,
+        [Parameter()][AllowNull()][PSCustomObject]$Record
+    )
+
+    if ($Record) {
+        if ($Record.quarantined) { return 'it is quarantined' }
+        if ($Record.sid -ne $Sid.Value) { return "it was approved for $($Record.sid), and the name now belongs to $($Sid.Value)" }
+        return ''
+    }
+    if ($Sid -in $script:AdminSids) { return '' }
+    if ($Protected -and $Grants.Count -eq 0) { return 'it is locked to administrators and there is no record of who it belongs to' }
+
+    $own = @($Grants | Where-Object { -not $_.IsInherited } | ForEach-Object { $_.IdentityReference })
+    if ($Sid -in $own) { return '' }
+    foreach ($other in $own) {
+        $account = Find-Account -Sid $other
+        if ($account.NotFound) { return "it has an entry for a deleted account, $other" }
+        if ($account.Error -ne 0) { throw "looking up $other failed with Windows error $($account.Error)." }
+        if ($account.IsUser) { return "it has an entry for another user, $($account.Name)" }
+    }
+    return ''
+}
+
+function Get-LiveName {
+    <#
+    .SYNOPSIS
+        Names the accounts in a list of ACEs, leaving out deleted ones.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Grants)
+
+    $names = foreach ($sid in ($Grants | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)) {
+        $account = Find-Account -Sid $sid
+        if (-not $account.NotFound) { if ($account.Name) { $account.Name } else { $sid } }
+    }
+    return $names -join ', '
+}
+
+function Get-FolderVerdict {
+    <#
+    .SYNOPSIS
+        Decides what one subfolder needs. Looks accounts up, writes nothing.
+    .DESCRIPTION
+        The sweep, the dry run and the watcher all decide here, so a preview
+        cannot differ from the real run.
+
+          listed with -SharedFolder   administrators, and the group if any
+          a user account              administrators and that user
+          a user account, but the     locked to administrators, and warned
+          folder was somebody else's  about until -ApproveFolder
+          anything else               never guessed at: locked if a broad group
+                                      can read it, warned about if anybody else
+                                      can, otherwise left alone
+    .PARAMETER RootWillChange
+        The root is about to be rewritten, which takes its old inherited
+        entries off every subfolder that still inherits.
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][System.Security.AccessControl.DirectorySecurity]$Acl,
+        [Parameter(Mandatory)][ScanFolderGuardian.Account]$Account,
+        [Parameter()][AllowNull()][PSCustomObject]$Record,
+        [Parameter()][switch]$RootWillChange
+    )
+
+    $name = [System.IO.Path]::GetFileName($Path)
+    $identity = "$($script:DomainName)\$name"
+
+    if ($script:SharedFolders.ContainsKey($name)) {
+        $group = $script:SharedFolders[$name]
+        $desired = Get-DesiredAceSet -UserSid $group -UserRightsValue 'Modify' -FullControlSids $script:AdminSids
+        if (Test-AclMatchesDesired -Acl $Acl -DesiredAces $desired) { return New-FolderVerdict -Path $Path -Status 'unchanged' }
+        $who = if ($group) { "$((Find-Account -Sid $group).Name) (Modify) + administrators" } else { 'administrators only' }
+        return New-FolderVerdict -Path $Path -Status 'fixed' -DesiredAces $desired `
+            -Message "Set shared folder '$Path' to $who." -DryMessage "would set shared folder '$Path' to $who."
+    }
+
+    if ($Account.Error -ne 0 -and -not $Account.NotFound) {
+        throw "looking up '$identity' failed with Windows error $($Account.Error), so it is not known whether this is an account."
+    }
+
+    $protected = $Acl.AreAccessRulesProtected
+    $adminOnly = Get-DesiredAceSet -FullControlSids $script:AdminSids
+    # Everybody but the administrators. CREATOR OWNER and CREATOR GROUP are
+    # templates for new items, not somebody with access.
+    $grants = @($Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+            $_.AccessControlType -eq 'Allow' -and $_.IdentityReference -notin $script:AdminSids -and
+            $_.IdentityReference.Value -notin 'S-1-3-0', 'S-1-3-1'
+        })
+
+    if ($Account.IsUser) {
+        $conflict = Get-ConflictReason -Sid $Account.Sid -Protected $protected -Grants $grants -Record $Record
+        if ($conflict) {
+            $why = "'$Path' is not given to ${identity}: $conflict."
+            $verdict = New-FolderVerdict -Path $Path -Status 'warned' `
+                -Message "$why Locked to administrators until somebody runs -ApproveFolder '$name'." `
+                -DryMessage "would lock '$Path' to administrators only. $why"
+            if (-not (Test-AclMatchesDesired -Acl $Acl -DesiredAces $adminOnly)) { $verdict.DesiredAces = $adminOnly }
+            if (-not $Record) { $verdict.Record = New-FolderRecord -Path $Path }
+            return $verdict
+        }
+
+        $desired = Get-DesiredAceSet -UserSid $Account.Sid -UserRightsValue $script:UserRightsValue -FullControlSids $script:AdminSids
+        # The idempotence gate: skip silently when already correct. Without it
+        # the log fills with thousands of no-op lines every sweep and real
+        # events become invisible.
+        if (Test-AclMatchesDesired -Acl $Acl -DesiredAces $desired) {
+            $verdict = New-FolderVerdict -Path $Path -Status 'unchanged'
+        }
+        else {
+            $verdict = New-FolderVerdict -Path $Path -Status 'fixed' -DesiredAces $desired `
+                -Message "Locked '$Path' to $identity ($($script:UserRights)) + administrators." `
+                -DryMessage "would lock '$Path' to $identity ($($script:UserRights))."
+        }
+        if (-not $Record) { $verdict.Record = New-FolderRecord -Path $Path -Sid $Account.Sid }
+        return $verdict
+    }
+
+    # Not a user account: a shared department folder, a leaver's, a typo.
+    $inheritedGoes = $RootWillChange -and -not $protected
+    $leaving = @($grants | Where-Object { $inheritedGoes -and $_.IsInherited })
+    $staying = @($grants | Where-Object { -not ($inheritedGoes -and $_.IsInherited) })
+
+    if ($staying | Where-Object { $_.IdentityReference.Value -match $BROAD_SID_PATTERN }) {
+        return New-FolderVerdict -Path $Path -Status 'warned' -DesiredAces $adminOnly `
+            -Message "'$Path' is not a user account AND was exposed to a broad group. Locked to administrators only. Review manually; list a shared folder with -SharedFolder '$name=GROUP'." `
+            -DryMessage "would lock '$Path' to administrators only: it is not a user account, yet its ACL grants a broad group."
+    }
+    $losing = Get-LiveName -Grants $leaving
+    if ($losing) {
+        return New-FolderVerdict -Path $Path -Status 'warned' `
+            -Message "'$Path' is not a user account and is open only through the root. Locking the root takes it away from: $losing. List a shared folder with -SharedFolder '$name=GROUP'."
+    }
+    $others = Get-LiveName -Grants $staying
+    if ($others) {
+        return New-FolderVerdict -Path $Path -Status 'warned' `
+            -Message "'$Path' is not a user account and is open to: $others. Left as it is. List it with -SharedFolder '$name=GROUP', or remove that access."
+    }
+    return New-FolderVerdict -Path $Path -Status 'skipped'
+}
+
+function Test-IsLink {
+    <#
+    .SYNOPSIS
+        True for a junction or a symbolic link. Not for every reparse point:
+        deduplication and cloud storage use those on ordinary folders.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][System.IO.DirectoryInfo]$Folder)
+
+    return [bool]$Folder.LinkType -or [ScanFolderGuardian.Native]::HasLinkTag($Folder.FullName.TrimEnd('\'))
+}
+
+function Get-FolderPlan {
+    <#
+    .SYNOPSIS
+        Reads one subfolder and returns its verdict, which is 'error' when
+        something about it could not be read.
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)][System.IO.DirectoryInfo]$Folder,
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter()][switch]$RootWillChange
+    )
+
+    $path = [System.IO.Path]::Combine($script:Root, $Folder.Name)
+    try {
+        # The ACL of a link is not the ACL of the folder behind it.
+        if (Test-IsLink -Folder $Folder) {
+            return New-FolderVerdict -Path $path -Status 'warned' `
+                -Message "'$path' is a link to '$($Folder.Target -join ', ')'. The folder behind it is not protected. Replace the link with a real folder."
+        }
+        # Always prefixed, unlike a configured principal: an '@' in a folder
+        # name must not turn it into a logon name from some other domain.
+        $account = Find-Account -Name "$($script:DomainName)\$($Folder.Name)"
+        $verdict = Get-FolderVerdict -Path $path -Acl (Get-Acl -LiteralPath $path) -Account $account `
+            -Record $State[$path] -RootWillChange:$RootWillChange
+        if (-not $script:SharedFolders.ContainsKey($Folder.Name)) { $verdict.Resolved = $account.IsUser }
+        return $verdict
+    }
+    catch {
+        return New-FolderVerdict -Path $path -Status 'error' -Message "checking '$path': $($_.Exception.Message)"
+    }
+}
+
+function Test-IgnoredFolder {
+    <#
+    .SYNOPSIS
+        True for the folders Windows itself keeps in a shared root. They must be
+        hidden and system as well, or anybody could hide behind the name.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][System.IO.DirectoryInfo]$Folder)
+
+    $hiddenSystem = [System.IO.FileAttributes]'Hidden, System'
+    return $Folder.Name -in 'DfsrPrivate', 'System Volume Information', '$RECYCLE.BIN' -and
+        ($Folder.Attributes -band $hiddenSystem) -eq $hiddenSystem
+}
+
+# ---------------------------------------------------------------------------
+# Enforcement: writing
+# ---------------------------------------------------------------------------
+function Invoke-FolderPlan {
+    <#
+    .SYNOPSIS
+        Carries out a verdict, or only reports it in a dry run, and returns
+        the status to count.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][PSCustomObject]$Plan)
+
+    if ($Plan.DesiredAces -and $script:IsDryRun) {
+        Write-GuardianLog -Level 'DRY-RUN' -Message $Plan.DryMessage
+        return $Plan.Status
+    }
+    try {
+        if ($Plan.DesiredAces) { Set-ManagedAcl -Path $Plan.Path -DesiredAces $Plan.DesiredAces | Out-Null }
+    }
+    catch {
+        Write-GuardianLog -Level 'ERROR' -Message "setting ACL on '$($Plan.Path)': $($_.Exception.Message)"
+        return 'error'
+    }
+    if ($Plan.Message) {
+        $level = switch ($Plan.Status) { 'warned' { 'WARN' } 'error' { 'ERROR' } default { 'INFO' } }
+        Write-GuardianLog -Level $level -Message $Plan.Message
+    }
+    return $Plan.Status
+}
+
+function Set-UserFolderAcl {
+    <#
+    .SYNOPSIS
+        Enforces one subfolder: the watcher's path, outside a sweep.
+    .OUTPUTS
+        'unchanged' already correct, nothing written or logged
+        'fixed'     ACL replaced
+        'skipped'   not a user account, and only administrators have access
+        'warned'    needs a person to look at it: see Get-FolderVerdict
+        'error'     enforcement failed
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$FolderPath)
+
+    try {
+        $folder = Get-Item -LiteralPath $FolderPath -Force
+        if (Test-IgnoredFolder -Folder $folder) { return 'skipped' }
+        $plan = Get-FolderPlan -Folder $folder -State (Read-FolderState)
+        if ($plan.Record) {
+            Update-FolderState { param($state) if (-not $state.ContainsKey($plan.Path)) { $state[$plan.Path] = $plan.Record } }
+        }
+        return Invoke-FolderPlan -Plan $plan
+    }
+    catch {
+        Write-GuardianLog -Level 'ERROR' -Message "checking '$FolderPath': $($_.Exception.Message)"
+        return 'error'
+    }
+}
+
 function Set-RootAcl {
     <#
     .SYNOPSIS
-        Enforces the root folder's ACL. Returns 'unchanged', 'fixed' or 'error'.
+        Writes the root folder's ACL. Returns 'fixed' or 'error'.
     .DESCRIPTION
         The root is the origin of the exposure: every auto-created subfolder
         inherits from it. It gets administrators plus the service account at
         FullControl, and optionally one browse group with non-inherited
         list-only rights so users can open the share at all.
-
-        A failure here is fatal to the caller by design. In the incident that
-        produced this script, an under-privileged run failed on the root and
-        then continued into the subfolders, leaving them half-rewritten.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([string])]
-    param([Parameter(Mandatory)][string]$Path)
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][object[]]$DesiredAces
+    )
 
+    if ($script:IsDryRun) {
+        $who = @('SYSTEM', 'Administrators') + $script:ServicePrincipals
+        Write-GuardianLog -Level 'DRY-RUN' -Message "would reset root ACL on '$Path' to $($who -join ', ')$(if ($script:BrowsePrincipal) { " + $($script:BrowsePrincipal) (list-only)" })."
+        return 'fixed'
+    }
     try {
-        $desired = Get-DesiredAceSet -FullControlSids $script:AdminSids -ListOnlySid $script:BrowseSid
-        $current = Get-Acl -LiteralPath $Path
-
-        if (Test-AclMatchesDesired -Acl $current -DesiredAces $desired) { return 'unchanged' }
-
-        if ($script:IsDryRun) {
-            $who = @('SYSTEM', 'Administrators') + $script:ServicePrincipals
-            Write-GuardianLog -Level 'DRY-RUN' -Message "would reset root ACL on '$Path' to $($who -join ', ')$(if ($script:BrowsePrincipal) { " + $($script:BrowsePrincipal) (list-only)" })."
-            return 'fixed'
-        }
-
-        Set-ManagedAcl -Path $Path -DesiredAces $desired | Out-Null
+        Set-ManagedAcl -Path $Path -DesiredAces $DesiredAces | Out-Null
         Write-GuardianLog "Root ACL reset on '$Path'."
         return 'fixed'
     }
@@ -798,81 +1157,90 @@ function Set-RootAcl {
     }
 }
 
-function Set-UserFolderAcl {
+function Save-SweepState {
     <#
     .SYNOPSIS
-        Enforces one per-user subfolder.
-    .OUTPUTS
-        'unchanged' already correct, nothing written or logged
-        'fixed'     ACL replaced
-        'skipped'   name is not an AD account and the folder is not exposed
-        'warned'    name is not an AD account but the ACL granted a broad group,
-                    so it was locked to administrators for manual review
-        'error'     enforcement failed
+        Records what a sweep learned: new folders, folders that are gone, and
+        names that stopped or started resolving.
+    .DESCRIPTION
+        Never replaces a record, so it cannot undo an approval made while the
+        sweep was running.
     #>
     [CmdletBinding(SupportsShouldProcess)]
-    [OutputType([string])]
-    param([Parameter(Mandatory)][string]$FolderPath)
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.IO.DirectoryInfo[]]$Children,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Plans
+    )
 
-    $folderName = Split-Path -Path $FolderPath -Leaf
-    # Always prefixed, unlike a configured principal: an '@' in a folder name
-    # must not turn it into a logon name from some other domain.
-    $identity = "$($script:DomainName)\$folderName"
+    $present = @{}
+    foreach ($child in $Children) { $present[[System.IO.Path]::Combine($script:Root, $child.Name)] = $true }
+    $gone = @($State.Keys | Where-Object { [System.IO.Path]::GetDirectoryName($_) -eq $script:Root -and -not $present[$_] })
+    $new = @($Plans | Where-Object { $_.Record })
+    $turned = @($Plans | Where-Object {
+            $null -ne $_.Resolved -and $State[$_.Path] -and $State[$_.Path].sid -and $State[$_.Path].missing -eq $_.Resolved
+        })
+    if (-not ($gone -or $new -or $turned)) { return }
 
-    try {
-        $account = Find-Account -Name $identity
-        if ($account.Error -ne 0 -and -not $account.NotFound) {
-            throw "looking up '$identity' failed with Windows error $($account.Error), so it is not known whether this is an account."
-        }
-        $sid = if ($account.IsUser) { $account.Sid } else { $null }
-        $current = Get-Acl -LiteralPath $FolderPath
-
-        # Not an AD account: a shared department folder, a stale folder, a typo.
-        # Never guess. Leave it as it is, because a subfolder can only have
-        # inherited the already-restrictive root ACL. The one exception is a
-        # folder whose own ACL grants a broad group: that is a live exposure and
-        # gets locked down, with a warning, rather than silently left readable.
-        if (-not $sid) {
-            if (-not (Test-HasBroadAccess -Acl $current)) { return 'skipped' }
-
-            $desired = Get-DesiredAceSet -FullControlSids $script:AdminSids
-            if ($script:IsDryRun) {
-                Write-GuardianLog -Level 'DRY-RUN' -Message "would lock '$FolderPath' to administrators only: name does not resolve to an account, yet its ACL grants a broad group."
-                return 'warned'
-            }
-            Set-ManagedAcl -Path $FolderPath -DesiredAces $desired | Out-Null
-            Write-GuardianLog -Level 'WARN' -Message "'$FolderPath' does not resolve to an account AND was exposed to a broad group. Locked to administrators only. Review manually."
-            return 'warned'
-        }
-
-        $desired = Get-DesiredAceSet -UserSid $sid -UserRightsValue $script:UserRightsValue `
-            -FullControlSids $script:AdminSids
-
-        # The idempotence gate: skip silently when already correct. Without it
-        # the log fills with thousands of no-op lines every sweep and real
-        # events become invisible.
-        if (Test-AclMatchesDesired -Acl $current -DesiredAces $desired) { return 'unchanged' }
-
-        if ($script:IsDryRun) {
-            Write-GuardianLog -Level 'DRY-RUN' -Message "would lock '$FolderPath' to $identity ($($script:UserRights))."
-            return 'fixed'
-        }
-
-        Set-ManagedAcl -Path $FolderPath -DesiredAces $desired | Out-Null
-        Write-GuardianLog "Locked '$FolderPath' to $identity ($($script:UserRights)) + administrators."
-        return 'fixed'
+    Update-FolderState {
+        param($state)
+        foreach ($path in $gone) { $state.Remove($path) }
+        foreach ($plan in $new) { if (-not $state.ContainsKey($plan.Path)) { $state[$plan.Path] = $plan.Record } }
+        foreach ($plan in $turned) { if ($state[$plan.Path]) { $state[$plan.Path].missing = -not $plan.Resolved } }
     }
-    catch {
-        Write-GuardianLog -Level 'ERROR' -Message "setting ACL on '$FolderPath': $($_.Exception.Message)"
-        return 'error'
+}
+
+function Complete-Sweep {
+    <#
+    .SYNOPSIS
+        Builds the summary of a sweep, writes it as JSON and returns it.
+    .DESCRIPTION
+        Every way out of a sweep ends here, failures included. A monitor that
+        alerts on a stale file is a monitor nobody configured; one that reads
+        compliant:false alerts today.
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)][string]$Reason,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Counts,
+        [Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Timer,
+        # What stopped the sweep. Logged, and counted as an error.
+        [Parameter()][string]$Problem = '',
+        [Parameter()][switch]$RootFailed,
+        # Stopped before the first write for a reason other than the root.
+        [Parameter()][switch]$Aborted
+    )
+
+    if ($Problem) {
+        Write-GuardianLog -Level 'ERROR' -Message $Problem
+        $Counts['error']++
     }
+    $total = 0
+    foreach ($v in $Counts.Values) { $total += $v }
+    $summary = [PSCustomObject]@{
+        Reason          = $Reason
+        Total           = $total
+        Counts          = $Counts
+        DurationSeconds = [math]::Round($Timer.Elapsed.TotalSeconds, 2)
+        RootFailed      = [bool]$RootFailed
+        Aborted         = [bool]$Aborted
+    }
+    Write-JsonSummary -Summary $summary
+    return $summary
 }
 
 function Invoke-Sweep {
     <#
     .SYNOPSIS
-        Enforces the root and every immediate subfolder, and reports counts.
+        Enforces every immediate subfolder and the root, and reports counts.
     .DESCRIPTION
+        Decides about every folder first and only then writes, because locking
+        the root changes what its subfolders inherit: a shared folder that was
+        open through the root would look as if it had always been closed. The
+        subfolders are written first and the root last, so nobody is shut out
+        of their own folder while the others are being done.
+
         The sweep is exhaustive on purpose. Restricting it to recently-modified
         folders looks tempting at several thousand folders, but changing a
         directory's ACL does not update its LastWriteTime, so a tampered folder
@@ -883,67 +1251,64 @@ function Invoke-Sweep {
     [OutputType([PSCustomObject])]
     param([Parameter(Mandatory)][string]$Reason)
 
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $counts = [ordered]@{ unchanged = 0; fixed = 0; skipped = 0; warned = 0; error = 0 }
+    $sweep = @{ Reason = $Reason; Counts = $counts; Timer = [System.Diagnostics.Stopwatch]::StartNew() }
 
-    $rootResult = Set-RootAcl -Path $script:Root
-    if ($rootResult -eq 'error') {
-        $sw.Stop()
-        $counts['error']++
-        $failed = [PSCustomObject]@{
-            Reason = $Reason; Total = 1; Counts = $counts
-            DurationSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2); RootFailed = $true
-        }
-        # Write the summary even on the failure path. A monitor that alerts on a
-        # stale file is a monitor nobody configured; one that reads
-        # compliant:false alerts today.
-        Write-JsonSummary -Summary $failed
-        return $failed
+    # ----- decide -----
+    try {
+        $state = Read-FolderState
     }
-    if ($rootResult -eq 'fixed') { $counts['fixed']++ }
+    catch {
+        return Complete-Sweep @sweep -Aborted -Problem "$($_.Exception.Message) Nothing was changed this sweep."
+    }
 
     # -ErrorAction Stop, not SilentlyContinue. Swallowing an access-denied here
     # returned an empty collection and the sweep went on to report "0 folder(s),
     # 0 error(s)" with compliant:true - a green dashboard over a tree where not
     # one folder was being enforced. An unreadable root is the loudest thing
-    # this script can find, not the quietest.
-    $rootUnreadable = $false
+    # this script can find, not the quietest. -Force includes hidden folders.
     try {
-        $children = @(Get-ChildItem -LiteralPath $script:Root -Directory -ErrorAction Stop)
+        $rootAces = Get-DesiredAceSet -FullControlSids $script:AdminSids -ListOnlySid $script:BrowseSid
+        $rootWillChange = -not (Test-AclMatchesDesired -Acl (Get-Acl -LiteralPath $script:Root) -DesiredAces $rootAces)
+        $children = @(Get-ChildItem -LiteralPath $script:Root -Directory -Force -ErrorAction Stop)
     }
     catch {
-        Write-GuardianLog -Level 'ERROR' -Message "cannot enumerate '$($script:Root)': $($_.Exception.Message). No subfolder was checked this sweep."
-        $children = @()
-        $counts['error']++
-        $rootUnreadable = $true
+        return Complete-Sweep @sweep -RootFailed -Problem "cannot enumerate '$($script:Root)': $($_.Exception.Message). No subfolder was checked this sweep."
+    }
+    $plans = @(
+        foreach ($child in $children) {
+            if (-not (Test-IgnoredFolder -Folder $child)) {
+                Get-FolderPlan -Folder $child -State $state -RootWillChange:$rootWillChange
+            }
+        }
+    )
+
+    # ----- write -----
+    try {
+        Save-SweepState -State $state -Children $children -Plans $plans
+    }
+    catch {
+        return Complete-Sweep @sweep -Aborted -Problem "cannot update the state file: $($_.Exception.Message) Nothing was changed this sweep."
+    }
+    foreach ($plan in $plans) { $counts[(Invoke-FolderPlan -Plan $plan)]++ }
+
+    $rootFailed = $false
+    if ($rootWillChange) {
+        $rootResult = Set-RootAcl -Path $script:Root -DesiredAces $rootAces
+        $counts[$rootResult]++
+        $rootFailed = $rootResult -eq 'error'
     }
 
-    foreach ($child in $children) {
-        $counts[(Set-UserFolderAcl -FolderPath $child.FullName)]++
-    }
-
-    $sw.Stop()
-    $total = 0
-    foreach ($v in $counts.Values) { $total += $v }
-
-    $summary = [PSCustomObject]@{
-        Reason          = $Reason
-        Total           = $total
-        Counts          = $counts
-        DurationSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
-        RootFailed      = $rootUnreadable
-    }
+    $summary = Complete-Sweep @sweep -RootFailed:$rootFailed
 
     # Stay quiet when nothing happened, so the log is a record of events rather
     # than a heartbeat. Startup and dry runs always report.
     $noteworthy = $counts['fixed'] -gt 0 -or $counts['warned'] -gt 0 -or $counts['error'] -gt 0
     if ($noteworthy -or $Reason -eq 'startup' -or $script:IsDryRun) {
         Write-GuardianLog ("{0} sweep: {1} folder(s) in {2}s - {3} fixed, {4} already correct, {5} skipped (not an account), {6} warned, {7} error(s)." -f `
-                $Reason, $total, $summary.DurationSeconds, $counts['fixed'], $counts['unchanged'], `
+                $Reason, $summary.Total, $summary.DurationSeconds, $counts['fixed'], $counts['unchanged'], `
                 $counts['skipped'], $counts['warned'], $counts['error'])
     }
-
-    Write-JsonSummary -Summary $summary
     return $summary
 }
 
@@ -972,7 +1337,8 @@ function Write-JsonSummary {
             errors          = $Summary.Counts['error']
             dryRun          = [bool]$script:IsDryRun
             rootFailed      = [bool]$Summary.RootFailed
-            compliant       = (-not $Summary.RootFailed -and $Summary.Counts['fixed'] -eq 0 -and $Summary.Counts['warned'] -eq 0 -and $Summary.Counts['error'] -eq 0)
+            aborted         = [bool]$Summary.Aborted
+            compliant       = (-not $Summary.RootFailed -and -not $Summary.Aborted -and $Summary.Counts['fixed'] -eq 0 -and $Summary.Counts['warned'] -eq 0 -and $Summary.Counts['error'] -eq 0)
         }
         $payload | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $script:JsonPath -Encoding UTF8
     }
@@ -991,7 +1357,7 @@ function Get-ExitCode {
     [OutputType([int])]
     param([Parameter(Mandatory)][PSCustomObject]$Summary)
 
-    if ($Summary.RootFailed) { return $EXIT_PREFLIGHT }
+    if ($Summary.RootFailed -or $Summary.Aborted) { return $EXIT_PREFLIGHT }
     if ($Summary.Counts['error'] -gt 0) { return $EXIT_ERROR }
     if ($Summary.Counts['warned'] -gt 0) { return $EXIT_WARNED }
     if ($Summary.Counts['fixed'] -gt 0) { return $EXIT_CHANGED }
@@ -1001,6 +1367,34 @@ function Get-ExitCode {
 # ---------------------------------------------------------------------------
 # Preflight
 # ---------------------------------------------------------------------------
+function Test-PathInside {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Folder
+    )
+    $folderFull = [System.IO.Path]::GetFullPath($Folder).TrimEnd('\') + '\'
+    return [System.IO.Path]::GetFullPath($Path).StartsWith($folderFull, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-FullPath {
+    <#
+    .SYNOPSIS
+        An absolute path without a trailing backslash, whatever was typed. The
+        state file is keyed by path, so one folder must have one spelling.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'An empty path was given.' }
+    $here = (Get-Location -PSProvider FileSystem).ProviderPath
+    $full = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($here, $Path))
+    if ($full -eq [System.IO.Path]::GetPathRoot($full)) { return $full }
+    return $full.TrimEnd('\')
+}
+
 function Test-Preflight {
     <#
     .SYNOPSIS
@@ -1016,6 +1410,7 @@ function Test-Preflight {
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter()][AllowEmptyCollection()][string[]]$Principals = @(),
+        [Parameter()][AllowEmptyCollection()][string[]]$SharedGroups = @(),
         [Parameter()][switch]$SkipSafetyGuard
     )
 
@@ -1041,6 +1436,24 @@ function Test-Preflight {
         }
     }
 
+    foreach ($g in $SharedGroups) {
+        if ([string]::IsNullOrWhiteSpace($g)) { continue }
+        $account = Find-Account -Name $g
+        if ($account.Error -ne 0) {
+            $problems += "-SharedFolder group '$g' does not resolve to a SID. Check the name, the domain, and this machine's trust with the domain."
+        }
+        elseif (-not $account.IsGroup) {
+            $problems += "-SharedFolder group '$g' is not a group."
+        }
+    }
+
+    # Whoever can write the state file decides who a folder belongs to, so it
+    # has no place in a tree that other people write to.
+    $statePath = Get-Variable -Scope Script -Name StatePath -ValueOnly -ErrorAction SilentlyContinue
+    if ($statePath -and (Test-PathInside -Path $statePath -Folder $Path)) {
+        $problems += "State file '$statePath' is inside the managed root. Put it outside '$Path'."
+    }
+
     # A log or JSON summary written inside the managed root inherits the root's
     # new DACL, so only SYSTEM, Administrators and the service account can write
     # it from that moment on. Under the scheduled task that is fine - the task
@@ -1053,9 +1466,7 @@ function Test-Preflight {
             @{ Name = 'JSON summary'; Value = (Get-Variable -Scope Script -Name JsonPath -ValueOnly -ErrorAction SilentlyContinue) }
         )) {
         if ([string]::IsNullOrWhiteSpace($t.Value)) { continue }
-        $full = [System.IO.Path]::GetFullPath($t.Value)
-        $rootFull = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
-        if ($full.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        if (Test-PathInside -Path $t.Value -Folder $Path) {
             $warnings += "$($t.Name) '$($t.Value)' is inside the managed root. It will inherit the locked-down root ACL, so only the service account will be able to write it. Put it outside '$Path'."
         }
     }
@@ -1167,7 +1578,7 @@ function Start-FolderWatcher {
 
             $result = Set-UserFolderAcl -FolderPath $newPath
             if ($result -eq 'skipped') {
-                Write-GuardianLog ("New folder '{0}' does not resolve to an account. Left as is; it can only inherit the restrictive root ACL." -f $newPath)
+                Write-GuardianLog ("New folder '{0}' is not a user account. Left as is; only administrators have access." -f $newPath)
             }
         }
     }
@@ -1189,7 +1600,6 @@ function Invoke-Main {
     param()
 
     # ----- resolve configuration into script scope -----
-    $script:Root = $RootPath
     $script:DomainName = $Domain
     $script:IsDryRun = [bool]$DryRun
     $script:UserRights = $UserRights
@@ -1198,13 +1608,8 @@ function Invoke-Main {
     $script:LogRetention = $LogRetentionCount
     $script:JsonPath = $JsonSummaryPath
 
-    if ($LogFile) {
-        $script:LogPath = $LogFile
-    }
-    else {
-        $base = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-        $script:LogPath = Join-Path (Join-Path $base 'Logs') 'ScanFolderACL.log'
-    }
+    $base = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+    $script:LogPath = if ($LogFile) { $LogFile } else { Join-Path (Join-Path $base 'Logs') 'ScanFolderACL.log' }
     $logDir = Split-Path -Path $script:LogPath -Parent
     if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
         New-Item -ItemType Directory -Path $logDir -Force | Out-Null
@@ -1217,13 +1622,22 @@ function Invoke-Main {
         }
     )
     $script:BrowsePrincipal = if ($BrowseGroup) { Resolve-PrincipalName -Name $BrowseGroup -DomainName $Domain } else { '' }
+    try {
+        $script:Root = Get-FullPath $RootPath
+        $script:StatePath = Get-FullPath $(if ($StateFile) { $StateFile } else { Join-Path $base 'State\ApprovedFolders.json' })
+        $sharedGroups = ConvertTo-SharedFolderMap -Value $SharedFolder -DomainName $Domain
+    }
+    catch {
+        Write-GuardianLog -Level 'ERROR' -Message "$($_.Exception.Message) Nothing was changed."
+        return $EXIT_PREFLIGHT
+    }
 
     $mode = if ($script:IsDryRun) { 'DRY-RUN' } elseif ($SweepOnly) { 'sweep-only' } else { 'resident' }
     Write-GuardianLog "=== Scan Folder ACL Guardian starting: mode=$mode root='$($script:Root)' domain='$Domain' ==="
 
     # ----- preflight -----
     $checkPrincipals = $script:ServicePrincipals + @($script:BrowsePrincipal)
-    $pre = Test-Preflight -Path $script:Root -Principals $checkPrincipals -SkipSafetyGuard:$Force
+    $pre = Test-Preflight -Path $script:Root -Principals $checkPrincipals -SharedGroups @($sharedGroups.Values) -SkipSafetyGuard:$Force
     foreach ($w in $pre.Warnings) { Write-GuardianLog -Level 'WARN' -Message $w }
     if (-not $pre.Passed) {
         foreach ($p in $pre.Problems) { Write-GuardianLog -Level 'ERROR' -Message $p }
@@ -1233,10 +1647,15 @@ function Invoke-Main {
     $script:AdminSids = $SYSTEM_SIDS + @($script:ServicePrincipals | ForEach-Object { Get-RequiredSid $_ })
     $script:BrowseSid = if ($script:BrowsePrincipal) { Get-RequiredSid $script:BrowsePrincipal } else { $null }
 
+    $script:SharedFolders = @{}
+    foreach ($name in $sharedGroups.Keys) {
+        $script:SharedFolders[$name] = if ($sharedGroups[$name]) { Get-RequiredSid $sharedGroups[$name] } else { $null }
+    }
+
     # ----- startup sweep -----
     $summary = Invoke-Sweep -Reason 'startup'
-    if ($summary.RootFailed) {
-        Write-GuardianLog -Level 'ERROR' -Message "Could not enforce the root ACL, so no subfolder was touched. This is deliberate: continuing would leave the tree half-applied. Verify this account can change permissions on '$($script:Root)'."
+    if ($summary.RootFailed -or $summary.Aborted) {
+        Write-GuardianLog -Level 'ERROR' -Message 'The startup sweep failed; the error above says why. Stopping.'
         return $EXIT_PREFLIGHT
     }
 
@@ -1252,6 +1671,12 @@ function Invoke-Main {
 # Dot-source guard: the test suite loads this file for its functions without
 # running it. '.' is the invocation name when dot-sourced.
 if (-not $DotSourceOnly -and $MyInvocation.InvocationName -ne '.') {
-    $code = Invoke-Main
+    # PowerShell exits with 1 after an unhandled error, and here 1 means
+    # "changes applied".
+    try { $code = Invoke-Main }
+    catch {
+        Write-GuardianLog -Level 'ERROR' -Message "stopped by an unexpected error: $($_.Exception.Message)"
+        $code = $EXIT_ERROR
+    }
     exit $code
 }

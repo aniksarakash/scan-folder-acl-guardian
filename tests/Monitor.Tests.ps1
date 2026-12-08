@@ -74,8 +74,8 @@ Describe 'monitor-check.ps1' {
         (Invoke-Monitor $script:JsonPath).Code | Should -Be 1
     }
 
-    It 'says CRITICAL when the root failed' {
-        $script:summary.RootFailed = $true
+    It 'says CRITICAL when <_>' -ForEach 'RootFailed', 'Aborted' {
+        $script:summary.$_ = $true
         Write-JsonSummary -Summary $script:summary
         (Invoke-Monitor $script:JsonPath).Code | Should -Be 2
     }

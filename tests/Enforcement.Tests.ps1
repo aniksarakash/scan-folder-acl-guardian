@@ -83,3 +83,283 @@ Describe 'Who a folder is opened to' {
         (Get-Summary).compliant | Should -BeFalse
     }
 }
+
+Describe 'A folder that was somebody else''s' {
+    BeforeEach { Initialize-Scenario }
+    AfterEach {
+        Remove-TestRoot $script:root
+        Remove-TestRoot $script:out
+    }
+
+    It 'stays locked when it has an entry for <label>, even after the state file is lost' -ForEach @(
+        @{ label = 'a deleted account'; who = 'DeadSid' }
+        @{ label = 'another user'; who = 'GuestSid' }
+    ) {
+        # The username has been given to somebody new. The folder still carries
+        # the previous person's SID, and the first lock removes it.
+        $f = New-TestFolder $script:MyLeaf -Allow 'S-1-5-18', 'S-1-5-32-544', (Get-Variable $who -Scope Script -ValueOnly) -Protected
+
+        foreach ($reason in 'startup', 'fallback', 'fallback') {
+            (Invoke-Sweep -Reason $reason).Counts['warned'] | Should -Be 1
+            Get-AllowSid $f | Should -Be (Join-Sid)
+        }
+        (Get-Summary).compliant | Should -BeFalse
+
+        if (Test-Path -LiteralPath $script:StatePath) { Remove-Item -LiteralPath $script:StatePath }
+        (Invoke-Sweep -Reason 'fallback').Counts['warned'] | Should -Be 1
+        Get-AllowSid $f | Should -Be (Join-Sid)
+        Get-Content -LiteralPath $script:logFile -Raw | Should -Match '-ApproveFolder'
+    }
+
+    It 'is locked when the name now belongs to a different SID than the recorded one' {
+        $f = New-TestFolder $script:MyLeaf
+        Invoke-Sweep -Reason 'startup' | Out-Null
+        Get-AllowSid $f | Should -Be (Join-Sid $script:MySid)
+        Update-FolderState { param($state) $state[$f].sid = $script:DeadSid.Value }
+
+        (Invoke-Sweep -Reason 'fallback').Counts['warned'] | Should -Be 1
+
+        Get-AllowSid $f | Should -Be (Join-Sid)
+        (Read-FolderState)[$f].sid | Should -Be $script:DeadSid.Value
+    }
+
+    It 'is not assumed because a colleague was added by hand' {
+        $f = New-TestFolder $script:MyLeaf -Allow 'S-1-5-32-544', $script:MySid, $script:GuestSid -Protected
+
+        (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 0
+        Get-AllowSid $f | Should -Be (Join-Sid $script:MySid)
+        Invoke-Sweep -Reason 'fallback' | Out-Null
+        (Get-Summary).compliant | Should -BeTrue
+    }
+
+    It 'is not assumed because the root hands down a personal entry' {
+        $f = New-TestFolder $script:MyLeaf
+        # The folder inherits the others, and not the owner of the name.
+        Set-ManagedAcl -Path $script:root -DesiredAces (Get-DesiredAceSet -ListOnlySid $script:MySid `
+                -FullControlSids 'S-1-5-32-544', $script:GuestSid, $script:DeadSid)
+        Get-AllowSid $f | Should -Not -Match $script:MySid
+
+        (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 0
+        Get-AllowSid $f | Should -Be (Join-Sid $script:MySid)
+    }
+}
+
+Describe 'A folder that is not a user account' {
+    BeforeEach { Initialize-Scenario }
+    AfterEach {
+        Remove-TestRoot $script:root
+        Remove-TestRoot $script:out
+    }
+
+    It 'gets its own warning when locking the root is what closes it' {
+        Set-TestAcl -Path $script:root -Allow 'S-1-5-18', 'S-1-5-32-544', $script:MySid, $script:Everyone -Protected
+        $f = New-TestFolder 'dept-inbox'
+
+        (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 1
+
+        Get-Content -LiteralPath $script:logFile -Raw | Should -Match "WARN: '[^']+dept-inbox'.+Everyone.+-SharedFolder 'dept-inbox=GROUP'"
+        Get-AllowSid $f | Should -Be (Join-Sid)
+        (Invoke-Sweep -Reason 'fallback').Counts['skipped'] | Should -Be 1
+        (Get-Summary).compliant | Should -BeTrue
+    }
+
+    It 'is locked and warned about once when a broad group is on its own list' {
+        $f = New-TestFolder 'old-transfers' -Allow 'S-1-5-32-544', $script:Everyone -Protected
+
+        (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 1
+        Get-AllowSid $f | Should -Be (Join-Sid)
+        (Invoke-Sweep -Reason 'fallback').Counts['skipped'] | Should -Be 1
+        (Get-Summary).compliant | Should -BeTrue
+    }
+
+    It 'is left as it is, with a warning every sweep, when a smaller group has access' {
+        $f = New-TestFolder 'finance' -Allow 'S-1-5-32-544', 'S-1-5-32-551' -Protected
+        $before = Get-AllowSid $f
+
+        foreach ($reason in 'startup', 'fallback') {
+            (Invoke-Sweep -Reason $reason).Counts['warned'] | Should -Be 1
+            Get-AllowSid $f | Should -Be $before
+        }
+        (Get-Summary).compliant | Should -BeFalse
+    }
+
+    It 'is skipped when it belonged to a leaver' {
+        $f = New-TestFolder 'somebody-who-left' -Allow 'S-1-5-18', 'S-1-5-32-544', $script:DeadSid -Protected
+        $before = Get-AllowSid $f
+        Invoke-Sweep -Reason 'startup' | Out-Null
+
+        (Invoke-Sweep -Reason 'fallback').Counts['skipped'] | Should -Be 1
+
+        Get-AllowSid $f | Should -Be $before
+        (Get-Summary).compliant | Should -BeTrue
+    }
+}
+
+Describe '-SharedFolder' {
+    BeforeEach { Initialize-Scenario }
+    AfterEach {
+        Remove-TestRoot $script:root
+        Remove-TestRoot $script:out
+    }
+
+    It 'gives <label> and then settles' -ForEach @(
+        @{ label = 'the group Modify'; group = 'S-1-5-32-545' }
+        @{ label = 'nobody but administrators access when there is no group'; group = $null }
+    ) {
+        $sid = [System.Security.Principal.SecurityIdentifier[]]@($group | Where-Object { $_ })
+        # Named after a real account, to prove the list wins.
+        $f = New-TestFolder $script:MyLeaf
+        Use-Scenario @{ SharedFolders = @{ $script:MyLeaf = $sid | Select-Object -First 1 } }
+
+        (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 0
+        Get-AllowSid $f | Should -Be (Join-Sid $sid)
+
+        (Invoke-Sweep -Reason 'fallback').Counts['unchanged'] | Should -Be 1
+        (Get-Summary).compliant | Should -BeTrue
+    }
+}
+
+Describe 'Links and hidden folders' {
+    BeforeEach { Initialize-Scenario }
+    AfterEach {
+        Remove-TestRoot $script:root
+        Remove-TestRoot $script:out
+    }
+
+    It 'warns about a junction and writes neither to it nor behind it' {
+        $target = Join-Path $script:out 'moved'
+        New-Item -ItemType Directory -Path $target | Out-Null
+        Set-TestAcl -Path $target -Allow $script:MySid, $script:Everyone -Protected
+        $link = Join-Path $script:root $script:MyLeaf
+        New-Item -ItemType Junction -Path $link -Target $target | Out-Null
+        $before = (Get-Acl -LiteralPath $link).AreAccessRulesProtected
+
+        foreach ($reason in 'startup', 'fallback') {
+            (Invoke-Sweep -Reason $reason).Counts['warned'] | Should -Be 1
+        }
+
+        (Get-Acl -LiteralPath $link).AreAccessRulesProtected | Should -Be $before
+        Get-AllowSid $target | Should -Match 'S-1-1-0'
+        (Get-Summary).compliant | Should -BeFalse
+    }
+
+    It 'enforces a hidden folder' {
+        $f = New-TestFolder 'hidden-drop' -Allow $script:MySid, $script:Everyone -Protected
+        (Get-Item -LiteralPath $f).Attributes = 'Directory, Hidden'
+
+        (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 1
+        Get-AllowSid $f | Should -Be (Join-Sid)
+    }
+
+    It 'ignores a Windows folder only when it is hidden and system too' {
+        $f = New-TestFolder 'DfsrPrivate' -Allow $script:MySid, $script:Everyone -Protected
+        (Get-Item -LiteralPath $f).Attributes = 'Directory, Hidden, System'
+        (Invoke-Sweep -Reason 'startup').Counts['warned'] | Should -Be 0
+        Get-AllowSid $f | Should -Match 'S-1-1-0'
+
+        (Get-Item -LiteralPath $f -Force).Attributes = 'Directory'
+        (Invoke-Sweep -Reason 'fallback').Counts['warned'] | Should -Be 1
+        Get-AllowSid $f | Should -Be (Join-Sid)
+    }
+}
+
+Describe 'How a sweep runs' {
+    BeforeEach { Initialize-Scenario }
+    AfterEach {
+        Remove-TestRoot $script:root
+        Remove-TestRoot $script:out
+    }
+
+    It 'gives every folder the same verdict in a dry run and in the real run' {
+        Set-TestAcl -Path $script:root -Allow 'S-1-5-18', 'S-1-5-32-544', $script:MySid, $script:Everyone -Protected
+        New-TestFolder $script:MyLeaf | Out-Null
+        New-TestFolder 'dept-inbox' | Out-Null
+        New-TestFolder 'exposed' -Allow $script:Everyone | Out-Null
+        New-TestFolder 'finance' -Allow 'S-1-5-32-551' -Protected | Out-Null
+        New-TestFolder 'left' -Allow $script:DeadSid -Protected | Out-Null
+        New-TestFolder 'listed' | Out-Null
+        $shared = @{ SharedFolders = @{ listed = $null } }
+        $before = Get-ChildItem -LiteralPath $script:root | ForEach-Object { (Get-Acl -LiteralPath $_.FullName).Sddl }
+
+        $script:carryOut = ${function:Invoke-FolderPlan}
+        Mock Invoke-FolderPlan {
+            $status = & $script:carryOut -Plan $Plan
+            $script:seen += "$(Split-Path $Plan.Path -Leaf)=$status"
+            $status
+        }
+        $script:seen = @()
+        Use-Scenario ($shared + @{ DryRun = $true })
+        $dry = Invoke-Sweep -Reason 'startup'
+        $dryRunSaw = $script:seen -join ' '
+        Get-ChildItem -LiteralPath $script:root | ForEach-Object { (Get-Acl -LiteralPath $_.FullName).Sddl } | Should -Be $before
+        Test-Path -LiteralPath $script:StatePath | Should -BeFalse
+
+        $script:seen = @()
+        Use-Scenario $shared
+        $real = Invoke-Sweep -Reason 'startup'
+
+        $script:seen.Count | Should -Be 6
+        $script:seen -join ' ' | Should -Be $dryRunSaw
+        ($real.Counts.Values -join ' ') | Should -Be ($dry.Counts.Values -join ' ')
+        $real.Counts['error'] | Should -Be 0
+    }
+
+    It 'locks the user folders before it touches the root' {
+        $f = New-TestFolder $script:MyLeaf
+        Mock Set-RootAcl { $script:userFolderAtRootTime = Get-AllowSid $f; 'fixed' }
+        Invoke-Sweep -Reason 'startup' | Out-Null
+        $script:userFolderAtRootTime | Should -Be (Join-Sid $script:MySid)
+    }
+
+    It 'writes nothing while the state file is damaged' {
+        $f = New-TestFolder 'exposed' -Allow $script:MySid, $script:Everyone -Protected
+        New-Item -ItemType Directory -Path (Split-Path $script:StatePath) | Out-Null
+        Set-Content -LiteralPath $script:StatePath -Value '{ "folders": ['
+
+        $s = Invoke-Sweep -Reason 'fallback'
+
+        Get-ExitCode -Summary $s | Should -Be 4
+        Get-AllowSid $f | Should -Match 'S-1-1-0'
+        (Get-Acl -LiteralPath $script:root).AreAccessRulesProtected | Should -BeFalse
+        (Get-Summary).compliant | Should -BeFalse
+        (Get-Summary).aborted | Should -BeTrue
+    }
+
+    It 'never replaces a record, and forgets a folder that is gone' {
+        $f = New-TestFolder $script:MyLeaf
+        $goneFolder = Join-Path $script:root 'gone'
+        $elsewhere = 'D:\Other\a.smith'
+        $stale = Read-FolderState
+        Update-FolderState {
+            param($state)
+            $state[$f] = New-FolderRecord -Path $f -Sid $script:GuestSid
+            $state[$goneFolder] = New-FolderRecord -Path $goneFolder
+            $state[$elsewhere] = New-FolderRecord -Path $elsewhere
+        }
+        # A sweep that started before the approval above was made.
+        Save-SweepState -State $stale -Children (Get-Item -LiteralPath $f) -Plans (Get-FolderPlan -Folder $f -State $stale)
+        (Read-FolderState)[$f].sid | Should -Be $script:GuestSid.Value
+
+        Invoke-Sweep -Reason 'fallback' | Out-Null
+        $state = Read-FolderState
+        $state.ContainsKey($goneFolder) | Should -BeFalse
+        $state.ContainsKey($elsewhere) | Should -BeTrue
+    }
+}
+
+Describe 'ConvertTo-SharedFolderMap' {
+    It 'reads one string or several, and cuts at the last equals sign' {
+        foreach ($value in @(, @('inbox=Finance Team|tmp|a=b=CONTOSO\hr|c=d=')), @(, @('inbox=Finance Team', 'tmp', 'a=b=CONTOSO\hr', 'c=d='))) {
+            $map = ConvertTo-SharedFolderMap -Value $value[0] -DomainName 'CONTOSO'
+            $map.Count | Should -Be 4
+            $map['INBOX'] | Should -Be 'CONTOSO\Finance Team'
+            $map['tmp'] | Should -Be ''
+            $map['a=b'] | Should -Be 'CONTOSO\hr'
+            $map['c=d'] | Should -Be ''
+        }
+    }
+
+    It 'refuses <_>' -ForEach @('a=X|A=Y', '=X', 'a\b=X') {
+        { ConvertTo-SharedFolderMap -Value $_ } | Should -Throw
+    }
+}

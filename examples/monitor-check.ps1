@@ -66,6 +66,10 @@ try {
         Write-Output 'CRITICAL - the guardian could not read or protect the root.'
         exit $CRITICAL
     }
+    if ($s.aborted) {
+        Write-Output 'CRITICAL - the guardian stopped before changing anything. Its log says why.'
+        exit $CRITICAL
+    }
     if ($s.compliant -isnot [bool]) { throw "'compliant' is not true or false." }
     if (-not $s.compliant) {
         Write-Output ("WARNING - not compliant: {0} fixed, {1} warned, {2} error(s) over {3} folder(s)." -f $s.fixed, $s.warned, $s.errors, $s.totalFolders)

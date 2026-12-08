@@ -254,11 +254,11 @@ Describe 'Set-ManagedAcl' {
         $acl = Get-Acl -Path $script:root
         $acl.AddAccessRule((New-AccessRule -Sid $script:Everyone -Rights ([System.Security.AccessControl.FileSystemRights]'FullControl')))
         Set-DirectoryAcl -Path $script:root -Acl $acl
-        Test-HasBroadAccess -Acl (Get-Acl -Path $script:root) | Should -BeTrue
+        Get-AllowSid $script:root | Should -Match 'S-1-1-0'
 
         Set-ManagedAcl -Path $script:root -DesiredAces (Get-DesiredAceSet -FullControlSids $SYSTEM_SIDS) | Should -BeTrue
 
-        Test-HasBroadAccess -Acl (Get-Acl -Path $script:root) | Should -BeFalse
+        Get-AllowSid $script:root | Should -Be (Join-Sid)
     }
 
     It 'writes nothing under -WhatIf' {
@@ -268,25 +268,38 @@ Describe 'Set-ManagedAcl' {
     }
 }
 
-Describe 'Test-HasBroadAccess' {
-    BeforeEach {
-        $script:root = New-TestRoot
-        Set-GuardianContext -Root $script:root
+Describe 'Get-FolderVerdict' {
+    BeforeAll {
+        function Get-TestVerdict {
+            <# The verdict for a protected, unlisted, non-account folder granting one SID. #>
+            param([string]$Sid, [string]$Name = 'dept')
+            $acl = New-Object System.Security.AccessControl.DirectorySecurity
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.AddAccessRule((New-AccessRule -Sid $Sid -Rights 'Read'))
+            Get-FolderVerdict -Path "D:\Scans\$Name" -Acl $acl `
+                -Account (New-Object ScanFolderGuardian.Account -Property @{ Name = $Name; Error = 1332 })
+        }
     }
-    AfterEach { Remove-TestRoot -Path $script:root }
+    BeforeEach { Set-GuardianContext -Root 'D:\Scans' }
 
-    It 'detects <_>' -ForEach @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-32-546', 'S-1-5-7', 'S-1-5-4', 'S-1-5-2') {
-        Set-ManagedAcl -Path $script:root -DesiredAces (Get-DesiredAceSet -FullControlSids $SYSTEM_SIDS) | Out-Null
-        $acl = Get-Acl -Path $script:root
-        $acl.AddAccessRule((New-AccessRule -Sid $_ -Rights ([System.Security.AccessControl.FileSystemRights]'Read')))
-        Set-DirectoryAcl -Path $script:root -Acl $acl
-
-        Test-HasBroadAccess -Acl (Get-Acl -Path $script:root) | Should -BeTrue
+    It 'locks a folder open to the broad group <_>' -ForEach @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-32-546', 'S-1-5-7', 'S-1-5-4', 'S-1-5-2') {
+        $v = Get-TestVerdict $_
+        $v.Status | Should -Be 'warned'
+        $v.DesiredAces.Count | Should -Be 2
     }
 
-    It 'does not flag an administrators-only ACL' {
-        Set-ManagedAcl -Path $script:root -DesiredAces (Get-DesiredAceSet -FullControlSids $SYSTEM_SIDS) | Out-Null
-        Test-HasBroadAccess -Acl (Get-Acl -Path $script:root) | Should -BeFalse
+    It 'locks a folder open to Domain Users or Domain Guests of any domain' {
+        foreach ($rid in 513, 514) {
+            (Get-TestVerdict "$($script:GuestSid.AccountDomainSid)-$rid").DesiredAces.Count | Should -Be 2
+        }
+    }
+
+    It 'only warns about a smaller group, and skips administrators and templates' {
+        $v = Get-TestVerdict 'S-1-5-32-551'
+        $v.Status | Should -Be 'warned'
+        $v.DesiredAces | Should -BeNullOrEmpty
+        (Get-TestVerdict 'S-1-5-32-544').Status | Should -Be 'skipped'
+        (Get-TestVerdict 'S-1-3-0').Status | Should -Be 'skipped'
     }
 }
 
@@ -306,8 +319,7 @@ Describe 'Set-UserFolderAcl' {
         $acl = Get-Acl -Path $f
         $acl.AreAccessRulesProtected | Should -BeTrue
         @($acl.Access).Count | Should -Be 3
-        $acl.Access.IdentityReference.Value | Should -Contain $script:Me
-        Test-HasBroadAccess -Acl $acl | Should -BeFalse
+        Get-AllowSid $f | Should -Be (Join-Sid $script:MySid)
     }
 
     It 'reports unchanged on the second pass, so sweeps are idempotent' {
@@ -340,7 +352,7 @@ Describe 'Set-UserFolderAcl' {
         Set-DirectoryAcl -Path $f -Acl $acl
 
         Set-UserFolderAcl -FolderPath $f | Should -Be 'warned'
-        Test-HasBroadAccess -Acl (Get-Acl -Path $f) | Should -BeFalse
+        Get-AllowSid $f | Should -Be (Join-Sid)
     }
 
     It 'changes nothing in dry-run mode but still reports what it would do' {
@@ -464,18 +476,19 @@ Describe 'Invoke-Sweep' {
 
 Describe 'Get-ExitCode' {
     It 'maps <label> to <expected>' -ForEach @(
-        @{ label = 'clean'; expected = 0; counts = @{ fixed = 0; warned = 0; error = 0 }; rootFailed = $false }
-        @{ label = 'changed'; expected = 1; counts = @{ fixed = 3; warned = 0; error = 0 }; rootFailed = $false }
-        @{ label = 'warned'; expected = 2; counts = @{ fixed = 0; warned = 1; error = 0 }; rootFailed = $false }
-        @{ label = 'errored'; expected = 3; counts = @{ fixed = 0; warned = 0; error = 2 }; rootFailed = $false }
-        @{ label = 'root failure'; expected = 4; counts = @{ fixed = 0; warned = 0; error = 0 }; rootFailed = $true }
+        @{ label = 'clean'; expected = 0; counts = @{ fixed = 0; warned = 0; error = 0 }; rootFailed = $false; aborted = $false }
+        @{ label = 'changed'; expected = 1; counts = @{ fixed = 3; warned = 0; error = 0 }; rootFailed = $false; aborted = $false }
+        @{ label = 'warned'; expected = 2; counts = @{ fixed = 0; warned = 1; error = 0 }; rootFailed = $false; aborted = $false }
+        @{ label = 'errored'; expected = 3; counts = @{ fixed = 0; warned = 0; error = 2 }; rootFailed = $false; aborted = $false }
+        @{ label = 'root failure'; expected = 4; counts = @{ fixed = 0; warned = 0; error = 0 }; rootFailed = $true; aborted = $false }
+        @{ label = 'aborted'; expected = 4; counts = @{ fixed = 0; warned = 0; error = 1 }; rootFailed = $false; aborted = $true }
     ) {
-        $summary = [PSCustomObject]@{ Counts = $counts; RootFailed = $rootFailed }
+        $summary = [PSCustomObject]@{ Counts = $counts; RootFailed = $rootFailed; Aborted = $aborted }
         Get-ExitCode -Summary $summary | Should -Be $expected
     }
 
     It 'ranks errors above changes, so a partly-failed run never reports success' {
-        $summary = [PSCustomObject]@{ Counts = @{ fixed = 5; warned = 1; error = 1 }; RootFailed = $false }
+        $summary = [PSCustomObject]@{ Counts = @{ fixed = 5; warned = 1; error = 1 }; RootFailed = $false; Aborted = $false }
         Get-ExitCode -Summary $summary | Should -Be 3
     }
 }
