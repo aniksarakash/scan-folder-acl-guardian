@@ -29,7 +29,7 @@ Describe '-RootPath' {
         $file = Join-Path $script:repo $_
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$null)
         ($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'RootPath' }).DefaultValue | Should -BeNullOrEmpty
-        (Get-Command $file).Parameters['RootPath'].Attributes.Mandatory | Should -Not -Contain $true
+        (Get-Command $file).Parameters['RootPath'].ParameterSets.Values.IsMandatory | Should -Not -Contain $true
     }
 }
 
