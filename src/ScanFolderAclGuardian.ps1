@@ -172,6 +172,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Asked here, because an empty list still means that somebody wanted to approve,
+# and inside a function $PSBoundParameters is the function's own.
+$script:ApproveAsked = $PSBoundParameters.ContainsKey('ApproveFolder')
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -2135,7 +2139,7 @@ function Invoke-Main {
     }
 
     $approve = @($ApproveFolder -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if ($ApproveFolder.Count -gt 0 -and -not $approve) {
+    if ($script:ApproveAsked -and -not $approve) {
         Write-GuardianLog -Level 'ERROR' -Message '-ApproveFolder needs a folder name. Nothing was changed.'
         return $EXIT_PREFLIGHT
     }

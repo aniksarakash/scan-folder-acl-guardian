@@ -723,6 +723,19 @@ Describe 'The script as a process' {
         Test-Path -LiteralPath (Split-Path $script:StatePath) | Should -BeFalse
     }
 
+    It 'exits with 4 when the list for -ApproveFolder is <list>' -ForEach @(
+        @{ list = '$null' }
+        @{ list = '@()' }
+    ) {
+        # -Command, because -File can pass neither. -DryRun, so that an ignored
+        # list stays harmless.
+        $line = "& '$($script:ScriptPath)' -RootPath '$($script:root)' -SweepOnly -DryRun -Force " +
+            "-StateFile '$($script:StatePath)' -LogFile '$($script:logFile)' -ApproveFolder $list; exit `$LASTEXITCODE"
+        & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $line | Out-Null
+        $LASTEXITCODE | Should -Be 4
+        Get-Content -LiteralPath $script:logFile | Should -Match 'ERROR: -ApproveFolder needs a folder name'
+    }
+
     It 'exits with 4 and changes nothing for <label>' -ForEach @(
         @{ label = 'a wrong domain'; with = '-Domain', 'NOSUCHDOMAIN' }
         @{ label = 'an unknown shared folder group'; with = '-SharedFolder', 'dept=NOSUCH\ghosts' }
