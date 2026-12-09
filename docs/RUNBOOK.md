@@ -268,6 +268,20 @@ that from reused usernames, so it stops with "have a different SID, all at once"
 and changes nothing. The same happens when `-Domain` is wrong, so check that
 first.
 
+A folder counts only while it is still open to the old or the new account, to a
+broad group such as Everyone or Domain Users, or through the root. If
+inheritance is off and only some other group has an entry, the guardian does not
+stop but locks the folders to administrators. Approving them, as below, opens
+them again.
+
+The stop can also mean that most known folders were quarantined and somebody
+turned inheritance on again for them. Do not approve those. Lock each of them
+again, and the next sweep goes on:
+
+```powershell
+icacls 'D:\Scans\j.doe' /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F'
+```
+
 If every username still belongs to the same person, approve the folders in **one
 run**. When only some are approved, the rest may be locked by the next sweep. Do
 not delete the state file instead: the folders carry the old SIDs, and without
@@ -292,10 +306,13 @@ $names.Count     # should be close to your number of users
 Use the new domain here. From then on only the new accounts can open the
 folders. The approvals are saved before the first folder is changed, so if the
 run is interrupted, the next sweep does the rest. One name that is not an
-account in the new domain stops the whole run; leave it out and try again. If
-the migration tool has already replaced the old SIDs on the folders, `$names`
-comes out too short. Make the list by hand then, without the quarantined
-folders.
+account in the new domain stops the whole run; leave it out and try again.
+
+If the old SIDs are no longer on the folders, `$names` comes out too short or
+empty. That happens when the migration tool has replaced them, when the files
+were copied without their permissions, or when the guardian has already locked
+the folders. Make the list by hand then, without the folders that were
+quarantined before the migration.
 
 The task is still disabled, so nothing is enforced until you start it again. If
 `-Domain` has not changed:

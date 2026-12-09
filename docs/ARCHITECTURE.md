@@ -120,7 +120,7 @@ folder was approved for.
 2. Stop if the lookups cannot be trusted: the domain does not resolve, five or
    more unlisted folders exist and none is a user account, or more than half of
    at least five known accounts have vanished or changed their SID since the
-   last sweep.
+   last sweep. Folders already locked because of a reused name do not count.
 3. Check that the root can be changed, if it has to be.
 4. Save the new records, write the subfolders, then write the root.
 
