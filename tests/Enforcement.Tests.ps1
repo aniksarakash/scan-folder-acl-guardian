@@ -563,6 +563,23 @@ Describe 'When account lookups cannot be trusted' {
             Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 0
         }
 
+        It 'stops as well when only <_> keeps the folders open' -ForEach 'the root', 'a broad group' {
+            # As after a copy to a new server without the permissions.
+            Set-TestAcl -Path $script:root -Allow $script:Everyone
+            foreach ($f in $script:folders) {
+                if ($_ -eq 'the root') { Set-TestAcl -Path $f }
+                else { Set-TestAcl -Path $f -Allow $script:Everyone -Protected }
+            }
+            $before = $script:folders | ForEach-Object { Get-AllowSid $_ }
+            $before | Should -Match 'S-1-1-0'
+            foreach ($n in $script:names) { $script:rids[$n] += 100 }
+
+            foreach ($i in 1, 2) { Get-ExitCode -Summary (Invoke-Sweep -Reason 'fallback') | Should -Be 4 }
+
+            $script:folders | ForEach-Object { Get-AllowSid $_ } | Should -Be $before
+            (Get-Summary).aborted | Should -BeTrue
+        }
+
         It 'approves many folders without reading the state file for each' {
             foreach ($n in $script:names[0..3]) { $script:rids[$n] += 100 }
             $script:readState = ${function:Read-FolderState}

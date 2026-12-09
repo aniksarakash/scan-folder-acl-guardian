@@ -972,8 +972,9 @@ function New-FolderVerdict {
         # which. $null when that was not asked: a link, or a listed shared
         # folder.
         Record = $null; Resolved = $null; Sid = $null
-        # The name belongs to another SID than the recorded one, and one of the
-        # two still has an entry on the folder.
+        # The name belongs to another SID than the recorded one, and the folder
+        # is still open: to one of the two, to a broad group, or through the
+        # root.
         Reassigned = $false
     }
 }
@@ -1099,7 +1100,14 @@ function Get-FolderVerdict {
                 -Message "$why Locked to administrators until somebody runs -ApproveFolder '$name'." `
                 -DryMessage "would lock '$Path' to administrators only. $why"
             if (-not (Test-FolderCompliant -Acl $Acl -DesiredAces $adminOnly)) { $verdict.DesiredAces = $adminOnly }
-            if ($Record) { $verdict.Reassigned = [bool]($grants | Where-Object { $_.IdentityReference.Value -in $Record.sid, $Account.Sid.Value }) }
+            if ($Record) {
+                # Not any entry: a former service account still has one on a
+                # folder that is already locked.
+                $verdict.Reassigned = [bool]($grants | Where-Object {
+                        $_.IsInherited -or $_.IdentityReference.Value -in $Record.sid, $Account.Sid.Value -or
+                        $_.IdentityReference.Value -match $BROAD_SID_PATTERN
+                    })
+            }
             else { $verdict.Record = New-FolderRecord -Path $Path }
             return $verdict
         }
@@ -1405,7 +1413,9 @@ function Get-LookupProblem {
         already stopped resolving at the last sweep does not count, and neither
         does a folder that is already locked because its name was reused. Such
         a folder may still need a write, for example for a new service account,
-        so what counts is whether one of the two accounts has an entry on it.
+        so what counts is whether it is still open: to one of the two accounts,
+        to a broad group, or through entries inherited from the root. The last
+        two are what is left when a tree is copied without its permissions.
     #>
     [CmdletBinding()]
     [OutputType([string])]
