@@ -1,10 +1,13 @@
 * text=auto eol=lf
 
-# PowerShell and Task Scheduler XML are consumed by Windows tooling.
+# PowerShell files are consumed by Windows tooling.
 *.ps1   text eol=crlf
 *.psd1  text eol=crlf
 *.psm1  text eol=crlf
-*.xml   text eol=crlf
+
+# The task definition is UTF-16. Stored as it is, so a clone, a ZIP and a raw
+# download all get the same working file. tools/check-sanitised.sh decodes it.
+install/*.xml binary
 
 # Keep hand-authored SVG diffable, but do not let GitHub count it as source.
 *.svg   text eol=lf linguist-documentation

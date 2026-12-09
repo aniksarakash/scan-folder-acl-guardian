@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+
 <#
 .SYNOPSIS
     Runs the Pester suite exactly the way CI runs it.
@@ -17,8 +18,8 @@
     Optional NUnit XML result file, for CI to upload as an artefact.
 
 .PARAMETER IncludeBenchmark
-    Also run the 3,000-folder scale benchmark. Excluded by default: it creates
-    and deletes 3,000 directories and takes roughly 30 seconds.
+    Also run the scale benchmark. Excluded by default: it creates and deletes
+    1,000 directories.
 
 .PARAMETER BenchmarkOnly
     Run only the benchmark.
@@ -85,5 +86,6 @@ Write-Output ("{0} passed, {1} failed, {2} skipped in {3:n2}s" -f
     $result.PassedCount, $result.FailedCount, $result.SkippedCount,
     $result.Duration.TotalSeconds)
 
-if ($result.FailedCount -gt 0) { exit 1 }
+# Not FailedCount: a test file that cannot be loaded has no failed tests.
+if ($result.Result -ne 'Passed') { exit 1 }
 exit 0

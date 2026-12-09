@@ -3,10 +3,11 @@
 # they must never reach a public repository.
 # ---------------------------------------------------------------------------
 Logs/
+State/
 *.log
 *.json.tmp
 
-# Screenshots and pasted terminal transcripts from the original incident
+# Screenshots and pasted terminal transcripts
 *.png
 *.jpg
 *.jpeg

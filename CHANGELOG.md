@@ -6,38 +6,83 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Fixed
-
-- CI never ran. Every job used `shell: ${{ matrix.shell }}` to pick the
-  PowerShell edition, and a step's `shell` key is resolved outside the matrix
-  context, so GitHub rejected the workflow at parse time with "Unrecognized
-  named-value: 'matrix'" and scheduled nothing. Each matrix leg now invokes
-  `powershell.exe` or `pwsh.exe` itself.
-- The root-unreadable regression test staged its access-denied with a real ACL,
-  which cannot hold for an elevated caller: the root is always written to grant
-  `BUILTIN\Administrators` Full Control, so on a CI runner the enumeration
-  succeeded and the test passed without entering the branch it exists to
-  protect. The denial is now forced at the `Get-ChildItem` call.
-- Pester was installed with `-MinimumVersion 5.5.0` alone, which resolves to the
-  newest release on the gallery (6.x) rather than the 5.x line this suite
-  targets. Pinned.
-- The sample sweep log used log messages the tool does not emit, and showed a
-  `SKIP:` line for a case the guardian deliberately keeps silent. Rewritten
-  against the real message strings.
+Upgrading: run the installer again with all your settings. Before that, do a dry
+run and list your shared folders with `-SharedFolder`.
 
 ### Added
 
-- `tools/Invoke-Tests.ps1`, so CI and a contributor run byte-for-byte the same
-  Pester invocation.
-- A README, with the enforcement model, the per-folder decision path and the
-  rollout order drawn out, plus reconstructed diagrams of the audit output and
-  of one folder's ACL before and after.
+- `-SharedFolder 'name=GROUP'` for folders that do not belong to one user.
+- A state file (`-StateFile`) that records which account each folder was
+  approved for, and `-ApproveFolder` to hand over a quarantined folder.
+- `aborted` and `ownerChecked` in the JSON summary.
+- The task has a second trigger that starts a stopped guardian again within five
+  minutes.
+- The installer and the task XML accept shared folders, and the installer
+  supports Group Managed Service Accounts.
+- Tests for the installer, the uninstaller, the watcher and the monitor, and a
+  CI job that installs and removes the real task.
+- A README, and `tools/Invoke-Tests.ps1`, which CI and contributors both use.
 
-## [1.0.0] - 2026-09-01
+### Changed
 
-First public release. This is the hardened, sanitised form of a script that has
-been running in production on a ~3,000-user domain since the incident described
-in the README.
+- A folder whose name now belongs to a different account is locked to
+  administrators until somebody approves it. So is one that was already locked
+  to administrators and has no record yet.
+- A folder that is not a user account and is open to somebody is a warning, not
+  a silent skip.
+- Every folder is judged before anything is written, and the root is written
+  last. The dry run reports what the real run does.
+- Folder owners are checked, and set to Administrators if necessary, when the
+  guardian runs elevated.
+- Rights must match exactly. A user raised from Modify to Full Control is put
+  back.
+- A first install leaves the task disabled unless `-StartNow` is given.
+- Only administrators can write to the install folder. The installer refuses a
+  folder that is a link or holds other files.
+- `-RestoreInheritance` asks before it re-opens the folders. `-Force` skips the
+  question.
+- An unexpected error ends with exit code `3`.
+- `-RootPath` has no default any more. Without it the guardian changes nothing
+  and exits with `4`.
+
+### Fixed
+
+- The installer could not register the task, and deleted an existing one first.
+- The sample monitor reported OK for a guardian that had stopped. It read fields
+  that the guardian does not write.
+- A folder named after a group was opened to the whole group.
+- A failed account lookup counted as "not an account", so a sweep during a
+  domain problem or with a wrong `-Domain` could report `compliant: true`.
+- A shared folder that was open through the root lost its users without a
+  warning.
+- A folder with an object entry, which .NET does not list, could be reported as
+  compliant while somebody else had access.
+- For a folder whose name ends in a space or a dot, the permissions of the folder
+  without that character were read and replaced.
+- `Get-Help` did not show the help of the scripts.
+- The test run passed when a test file could not be loaded.
+- A junction was reported as compliant while the folder behind it stayed open.
+  Hidden folders were not checked at all.
+- Steady folder activity could put off the fallback sweep for ever, and a broken
+  watcher was never replaced.
+- An account with two roles, or a domain given by its DNS name, caused a rewrite
+  on every sweep.
+- Several accounts in `-ServiceAccount` did not work in the installed task, and
+  neither did a `-RootPath` ending in a backslash.
+- The task XML was not valid UTF-16.
+- The snapshot in the runbook left out the root, and its restore command did not
+  work in Windows PowerShell 5.1.
+- The CI workflow did not start, because a step's `shell` key cannot use the
+  matrix. Pester is pinned to 5.x.
+
+### Known limits
+
+- The contents of a user folder are not checked. See the
+  [runbook](docs/RUNBOOK.md#step-4-reset-the-contents-once).
+
+## 1.0.0 - 2026-09-01
+
+First public version. It has no tag or GitHub release.
 
 ### Added
 
@@ -52,21 +97,21 @@ in the README.
 - Deterministic exit codes (`0` clean, `1` fixed, `2` warned, `3` errors,
   `4` preflight/root failure) and a machine-readable `-JsonSummaryPath`
   suitable for a monitoring probe.
-- A preflight check that probes for `SeSecurityPrivilege` before touching
-  anything, so the script refuses to start rather than half-applying a change.
+- A preflight check that warns when the process does not hold
+  `SeSecurityPrivilege`. It does not refuse to start.
 - A preflight warning when the log or JSON summary is configured to live inside
   the managed root, where it would inherit the locked-down ACL.
 - Log rotation by size, so an unattended service cannot fill the system drive.
-- An installer and an uninstaller for the scheduled task, the uninstaller able
-  to revert the folders it protected back to inheritance.
-- 58 Pester tests that operate on real directories with real ACLs, plus a
-  3,000-folder scale benchmark behind a `Benchmark` tag.
+- An installer and an uninstaller for the scheduled task. The uninstaller can
+  turn inheritance back on.
+- 58 Pester tests that operate on real directories with real ACLs, plus a scale
+  benchmark behind a `Benchmark` tag.
 - PSScriptAnalyzer enforcement including `PSUseCompatibleSyntax` for Windows
   PowerShell 5.1, run in CI against both PowerShell editions.
 
 ### Fixed
 
-Relative to the original in-house script this was extracted from:
+Compared with earlier drafts:
 
 - A sweep that could not enumerate the managed root used to report
   `0 folder(s), 0 error(s)` and `compliant: true` - a green dashboard over a
@@ -81,5 +126,3 @@ Relative to the original in-house script this was extracted from:
   broken in exactly the steady state the guardian spends its life in.
 - Folder paths are handled with `-LiteralPath`. Names arrive from the scanning
   platform, and a `[` in a name made `-Path` treat it as a wildcard.
-
-[1.0.0]: https://github.com/aniksarakash/scan-folder-acl-guardian/releases/tag/v1.0.0

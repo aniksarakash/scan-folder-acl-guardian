@@ -5,14 +5,14 @@
 <h1 align="center">Scan Folder ACL Guardian</h1>
 
 <p align="center">
-  Keeps every per-user folder under a shared scan destination readable by its
-  owner and by nobody else - including the folders that do not exist yet.
+  Keeps every per-user folder under a shared scan destination private to its
+  owner, including the folders that do not exist yet.
 </p>
 
 <p align="center">
   <a href="https://github.com/aniksarakash/scan-folder-acl-guardian/actions/workflows/ci.yml"><img src="https://github.com/aniksarakash/scan-folder-acl-guardian/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE" alt="Windows PowerShell 5.1 and PowerShell 7">
-  <img src="https://img.shields.io/badge/tests-58%20Pester-3fb950" alt="58 Pester tests">
+  <img src="https://img.shields.io/badge/tests-242%20Pester-3fb950" alt="242 Pester tests">
   <img src="https://img.shields.io/badge/dependencies-none-64748b" alt="No dependencies">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT licence"></a>
 </p>
@@ -21,20 +21,14 @@
 
 ## The problem
 
-Multi-function printers driven by a scan-management platform - MyQ, PaperCut,
-uniFLOW, or a plain scan-to-folder job - write into one common folder and
-auto-create a subfolder per user, named after the user's `sAMAccountName`.
+Multi-function printers driven by a scan-management platform (MyQ, PaperCut,
+uniFLOW, or a plain scan-to-folder job) write into one shared folder and create
+a subfolder per user, named after the user's `sAMAccountName`.
 
 Nothing sets permissions on those subfolders. They inherit the root's ACL. If
-the root grants `Everyone` or `Domain Users` read access - and it usually does,
-because that is how the share was made to work in the first place - then every
-scan every employee has ever made is readable by every other employee.
-
-That was the situation on the network this came from: a ~3,000-user
-manufacturing group whose scan root carried an inherited `Everyone: Full
-Control`. The folders held payslips, national ID cards, contracts and medical
-certificates. No exploit was involved. The permissions were doing exactly what
-they had been configured to do, and nobody had looked.
+the root grants `Everyone` or `Domain Users` access, which is an easy way to
+make such a share work, then every user can read every other user's scans. No
+exploit is involved. The permissions do exactly what they were configured to do.
 
 <p align="center">
   <img src="docs/assets/acl-before-after.svg" alt="One user's scan folder before and after: an inherited Everyone Full Control entry replaced by SYSTEM, Administrators, the service account and the folder's own owner" width="100%">
@@ -42,22 +36,22 @@ they had been configured to do, and nobody had looked.
 
 ## What it does
 
-Makes each subfolder private to the one account whose name matches it, and
-keeps it that way without a human in the loop.
+Makes each subfolder private to the one user account whose name matches it, and
+keeps it that way.
 
 ```mermaid
 flowchart LR
-    A["<b>Startup sweep</b><br/>every folder, unconditionally"]:::trigger
+    A["<b>Startup sweep</b><br/>every folder"]:::trigger
     B["<b>FileSystemWatcher</b><br/>folder created or renamed<br/>+ 3s settle delay"]:::trigger
-    C["<b>Fallback timer</b><br/>every 10 minutes,<br/>everything again"]:::trigger
+    C["<b>Fallback sweep</b><br/>every 10 minutes,<br/>every folder again"]:::trigger
 
     A --> D
     B --> D
     C --> D
 
-    D{"Compare the live DACL<br/>to the desired set"}:::decide
+    D{"Compare the folder<br/>with the desired state"}:::decide
     D -->|already correct| E["Do nothing.<br/>No write. No log line."]:::quiet
-    D -->|differs| F["Disable inheritance,<br/>drop explicit ACEs,<br/>apply the desired set"]:::act
+    D -->|differs| F["Disable inheritance,<br/>remove the old entries,<br/>apply the desired ones"]:::act
     F --> G["Log the change"]:::act
 
     classDef trigger fill:#1d4ed8,stroke:#93c5fd,color:#ffffff
@@ -66,37 +60,31 @@ flowchart LR
     classDef act     fill:#15803d,stroke:#86efac,color:#ffffff
 ```
 
-The three paths exist because none of them is sufficient alone. The watcher is
-best-effort: its events come from a kernel buffer that drops events when it
-overflows, so the guardian raises that buffer to 64 KB *and* treats an overflow
-error as "sweep now". The timer catches everything else - a missed event, a
-service restart, a folder created by hand. And the sweep is exhaustive rather
-than incremental because **changing a directory's ACL does not update its
-`LastWriteTime`**: there is no cheap "what changed since last time" query to
-build an incremental check on. Measured cost of being exhaustive: about 11
-seconds for 3,000 folders.
+A new folder inherits from the locked root, so it starts out closed. The watcher
+gives its owner access within seconds. The watcher can lose events, so the sweep
+is the safety net. It checks every folder each time, because **changing a
+directory's ACL does not update its `LastWriteTime`**, and there is no cheap way
+to ask what changed.
 
-Comparing before writing is what makes the log worth reading. A folder already
-in the desired state is neither rewritten nor logged, so a quiet log means a
-quiet share, and the steady state performs zero ACL writes.
+A folder that is already correct is neither rewritten nor logged. A quiet log
+means a quiet share.
 
 ### What happens to one folder
 
-The interesting decisions are the ones where the tool refuses to act.
-
 ```mermaid
 flowchart TD
-    S(["A subfolder of the scan root"]):::start --> R{"Does its name resolve<br/>to a domain account?"}:::decide
+    S(["A subfolder of the scan root"]):::start --> L{"Listed with<br/>-SharedFolder?"}:::decide
+    L -->|yes| SH["Set to its group,<br/>or to administrators only"]:::act
 
-    R -->|yes| M{"Does its ACL already<br/>match the desired set?"}:::decide
-    M -->|yes| U["<b>unchanged</b><br/>silent, no write"]:::quiet
-    M -->|no| K["Grant the owner Modify.<br/>SYSTEM, Administrators and the<br/>service account keep Full control.<br/>Everything else is removed."]:::act
-    K --> FX["<b>fixed</b>"]:::act
+    L -->|no| R{"Is its name<br/>a user account?"}:::decide
+    R -->|yes| Q{"Was it<br/>somebody else's?"}:::decide
+    Q -->|no| K["Modify for that user. Full Control<br/>for SYSTEM, Administrators and the<br/>service account. Nobody else."]:::act
+    Q -->|yes| W1["<b>warned</b> - quarantined:<br/>administrators only until<br/>-ApproveFolder"]:::warn
 
-    R -->|no| B{"Does its own ACL<br/>grant a broad group?"}:::decide
-    B -->|no| SK["<b>skipped</b> - left alone.<br/>It can only have inherited the<br/>root ACL, which is already narrow."]:::quiet
-    B -->|yes| W["Lock to administrators only.<br/>Do not guess an owner."]:::warn
-    W --> WN["<b>warned</b> - a human decides<br/>what this folder is for"]:::warn
+    R -->|no| B{"Who can<br/>open it?"}:::decide
+    B -->|only administrators| SK["<b>skipped</b> - left alone"]:::quiet
+    B -->|a broad group, or anybody<br/>through the open root| W2["<b>warned</b> - closed to<br/>everyone but administrators"]:::warn
+    B -->|other accounts with<br/>their own entry| W3["<b>warned</b> - left as it is,<br/>a person decides"]:::warn
 
     classDef start  fill:#0f172a,stroke:#64748b,color:#ffffff
     classDef decide fill:#7c3aed,stroke:#c4b5fd,color:#ffffff
@@ -105,15 +93,35 @@ flowchart TD
     classDef warn   fill:#b45309,stroke:#fcd34d,color:#ffffff
 ```
 
-A folder called `qc-shared-inbox` might be a legitimate department drop box.
-Breaking a business process to fix a hypothetical is a bad trade, so the tool
-never invents an owner - it either leaves the folder alone or narrows it to
-administrators and says so.
+- **Shared folders must be listed**, for example
+  `-SharedFolder 'Team-Inbox=Team Leads', 'tmp'`. An unlisted one that people
+  reach through the open root is closed by the first enforcing run. The dry run
+  shows this beforehand.
+- **A reused username does not inherit a leaver's scans.** The guardian records
+  which account (by SID) each folder was approved for. When the name belongs to
+  somebody new, the folder is locked until an administrator runs
+  `-ApproveFolder`.
+- **A folder named after a group is not opened to that group.** Only user
+  accounts count.
+- **It stops when it cannot trust its own answers.** If the root cannot be read
+  or account lookups look broken, the sweep changes nothing, reports
+  `compliant: false` and exits with `4`.
 
-The other refusal that matters: **an unreadable root is an error, not an empty
-result.** A sweep that cannot enumerate the tree sets `rootFailed`, reports
-`compliant: false` and exits non-zero. The most dangerous failure mode for a
-compliance tool is a green light over a system it never checked.
+## Limits
+
+Read these before you rely on it.
+
+- **Only the folders are checked, not what is inside them.** A file that has its
+  own permissions, or that was *moved* in from another folder on the same
+  volume, keeps them. Anybody who knows its path may still be able to open it,
+  and the guardian reports `compliant: true`. Reset the contents once after the
+  first run: [runbook, step 4](docs/RUNBOOK.md#step-4-reset-the-contents-once).
+- **The first run cannot recognise every leaver.** If a leaver's username
+  already belongs to somebody new, and the old folder only had inherited access,
+  the new person gets it. Move leavers' folders out first.
+- **Share permissions are up to you.** Give users Change, not Full Control.
+- Administrators and the service account can read everything. Backup and scan
+  delivery need that.
 
 ## Desired state
 
@@ -126,16 +134,22 @@ Applied to each user subfolder, with inheritance disabled:
 | scan platform service account(s) | FullControl |
 | `<DOMAIN>\<foldername>` | Modify (configurable) |
 
-And to the root itself: the same three, plus an optional browse group with
-**list-only** rights and no inheritance, so a user can open the share and see
-the folder list but never reach inside a folder. Pair it with Access-Based
-Enumeration on the SMB share so each user sees only their own.
+The root gets the first three, plus an optional browse group with **list-only**
+rights that subfolders do not inherit. With it a user can open the share and see
+the folder list, but not look inside a folder. Turn on access-based enumeration
+on the SMB share, so that each user sees only their own.
+
+The owner of these folders is set to Administrators, unless it is already
+Administrators, SYSTEM or a service account. That needs an elevated process.
 
 ## Quick start
 
 Windows PowerShell 5.1 or PowerShell 7. No modules, no dependencies, no reboot.
 
-**1. Audit first - this writes nothing at all.**
+Run these in an elevated PowerShell on the server that owns the volume. Read the
+[runbook](docs/RUNBOOK.md) before you use it on a live share.
+
+**1. Audit first. This changes no permissions.**
 
 ```powershell
 .\src\ScanFolderAclGuardian.ps1 `
@@ -143,168 +157,161 @@ Windows PowerShell 5.1 or PowerShell 7. No modules, no dependencies, no reboot.
     -Domain 'CONTOSO' `
     -ServiceAccount 'svc_scan_acl' `
     -BrowseGroup 'CONTOSO\Domain Users' `
-    -SweepOnly -DryRun `
-    -LogFile 'C:\Temp\guardian-audit.log'
+    -SweepOnly -DryRun
 ```
 
 <p align="center">
-  <img src="docs/assets/audit-terminal.svg" alt="Terminal output of the read-only audit: the guardian reports the root ACL and each folder it would lock, flags a folder whose name is not an account, and exits 1 without writing anything" width="100%">
+  <img src="docs/assets/audit-terminal.svg" alt="Terminal output of the read-only audit: the guardian reports each folder it would lock, flags a folder that is not a user account, reports the root ACL, and exits with 2 without changing anything" width="100%">
 </p>
 
-Read the log end to end. Every `does not resolve to an account` line needs a
-decision before you enforce anything.
+Every folder that is not a user account and is open to somebody needs a decision
+before you go on. List the shared ones with `-SharedFolder`.
 
-**2. Enforce - on a pilot subset first, then the tree.**
-
-```powershell
-.\src\ScanFolderAclGuardian.ps1 -RootPath 'D:\Scans' -Domain 'CONTOSO' `
-    -ServiceAccount 'svc_scan_acl' -BrowseGroup 'CONTOSO\Domain Users' -SweepOnly
-```
-
-**3. Install it as a resident scheduled task.**
+**2. Install it as a scheduled task.**
 
 ```powershell
 .\install\Install-ScanFolderGuardian.ps1 `
     -RootPath 'D:\Scans' `
+    -Domain 'CONTOSO' `
     -ServiceAccount 'svc_scan_acl' `
-    -BrowseGroup 'Domain Users' `
-    -StartNow
+    -BrowseGroup 'CONTOSO\Domain Users' `
+    -SharedFolder 'Team-Inbox=Team Leads', 'tmp'
+```
+
+A first install leaves the task disabled, so nothing is enforced yet.
+
+**3. Start enforcing.**
+
+```powershell
+Enable-ScheduledTask -TaskName 'ScanFolderAclGuardian'
+Start-ScheduledTask  -TaskName 'ScanFolderAclGuardian'
 ```
 
 ## Rolling it out
 
-This is the order the production deployment actually went in, and the reason
-each step exists is in the [runbook](docs/RUNBOOK.md).
+The [runbook](docs/RUNBOOK.md) has the commands for each step.
 
 ```mermaid
 flowchart LR
-    S["<b>1. Snapshot</b><br/>export every SDDL<br/>to CSV - your rollback"]:::plain
-    A["<b>2. Audit</b><br/>-SweepOnly -DryRun<br/>writes nothing"]:::plain
-    P["<b>3. Pilot</b><br/>40 folders on a<br/>scratch root"]:::plain
-    V["<b>4. Verify as a user</b><br/>own folder opens,<br/>someone else's is denied"]:::check
-    E["<b>5. Enforce</b><br/>the full tree"]:::act
-    I["<b>6. Install</b><br/>resident scheduled task<br/>+ JSON summary"]:::act
-    M["<b>7. Monitor</b><br/>alert on compliant:false<br/><i>and</i> on summary age"]:::check
+    S["<b>Prepare</b><br/>list shared folders,<br/>move leavers out,<br/>snapshot permissions"]:::plain
+    A["<b>1. Audit</b><br/>-SweepOnly -DryRun"]:::plain
+    P["<b>2. Pilot</b><br/>a few empty folders,<br/>checked as a user"]:::check
+    E["<b>3. Install</b><br/>and enforce"]:::act
+    C["<b>4. Reset contents</b><br/>once"]:::act
+    M["<b>5. Monitor</b><br/>compliant <i>and</i><br/>summary age"]:::check
 
-    S --> A --> P --> V --> E --> I --> M
+    S --> A --> P --> E --> C --> M
 
     classDef plain fill:#1d4ed8,stroke:#93c5fd,color:#ffffff
     classDef check fill:#7c3aed,stroke:#c4b5fd,color:#ffffff
     classDef act   fill:#15803d,stroke:#86efac,color:#ffffff
 ```
 
-Rollback at any point is `.\install\Uninstall-ScanFolderGuardian.ps1`, which can
-revert the folders it protected back to inheritance.
+`.\install\Uninstall-ScanFolderGuardian.ps1` removes the task and **changes no
+permissions**. To go back to the old ones, see
+[rollback](docs/RUNBOOK.md#rollback).
 
 ## Monitoring
 
-`-JsonSummaryPath` writes a summary after every sweep:
+The installed task writes a summary to `Logs\last-sweep.json` after every sweep.
+In a manual run, `-JsonSummaryPath` does the same.
 
 ```json
 {
-  "timestamp": "2026-08-04T09:22:14.318Z",
+  "timestampUtc": "2026-01-05T09:30:00.0000000Z",
+  "rootPath": "D:\\Scans",
   "reason": "fallback",
-  "total": 3014,
-  "counts": { "fixed": 0, "unchanged": 3013, "skipped": 1, "warned": 0, "error": 0 },
-  "durationSeconds": 11.08,
+  "totalFolders": 1000,
+  "durationSeconds": 10,
+  "fixed": 0,
+  "alreadyCorrect": 999,
+  "skipped": 1,
+  "warned": 0,
+  "errors": 0,
   "dryRun": false,
   "rootFailed": false,
+  "aborted": false,
+  "ownerChecked": true,
   "compliant": true
 }
 ```
 
-Alert on **both** `compliant == false` and the file's age. The first means the
-guardian is running and unhappy. The second means it is not running at all -
-and that is the failure that otherwise leaves a permanently green dashboard
-behind it. [`examples/monitor-check.ps1`](examples/monitor-check.ps1) is a
-working Nagios/Icinga-style probe that checks both.
+Alert on **both** `compliant` not being `true` and the age of `timestampUtc`.
+The first means that the guardian found something. The second means that it is
+not running, and then the last summary stays green for ever.
+[`examples/monitor-check.ps1`](examples/monitor-check.ps1) is a
+Nagios/Icinga-style probe that checks both.
 
-Exit codes, for a scheduled compliance check:
+Do not alert on the task's *Last Run Result*. `0x800710E0` is
+[normal](docs/TROUBLESHOOTING.md#the-task-shows-last-run-result-0x800710e0).
+
+Exit codes of a one-shot run:
 
 | Code | Meaning |
 | --- | --- |
 | `0` | Already compliant, nothing changed |
-| `1` | Changes applied |
-| `2` | Warnings raised, review needed |
+| `1` | Changes applied, or pending in a dry run |
+| `2` | Warnings, review needed |
 | `3` | Errors during enforcement |
-| `4` | Preflight or root failure - nothing was changed |
+| `4` | Nothing was changed: the preflight failed, account lookups cannot be trusted, or the state file is damaged. Also when the root could not be read or protected |
 
-A [sample sweep log](examples/sample-sweep-log.txt) shows the whole arc: a first
-enforcing run, quiet steady state, a folder created by the scan platform, and
-someone re-adding `Domain Users` by hand with the guardian taking it straight
-back off.
+The [sample log](examples/sample-sweep-log.txt) shows a first run, the quiet
+after it, a new folder, and a permission that somebody changed by hand.
 
 ## Notes from building it
 
-Three things that were not obvious. All three are in
-[ARCHITECTURE.md](docs/ARCHITECTURE.md) at length.
+Three things that are easy to get wrong. [ARCHITECTURE.md](docs/ARCHITECTURE.md)
+has the details.
 
-- **`Set-Acl` is the wrong API here.** It writes the whole security descriptor
-  including the SACL, and writing a SACL requires `SeSecurityPrivilege`. On a
-  folder whose DACL is already protected - every folder this tool has touched -
-  a non-elevated `Set-Acl` throws `PrivilegeNotHeldException` where
-  `FileSystemAclExtensions::SetAccessControl` succeeds. Using it would have
-  broken re-enforcement in exactly the steady state the guardian lives in. This
-  was found empirically, not assumed.
-- **Rights must be compared bitwise.** .NET normalises `Modify` to
-  `Modify, Synchronize` when reading a descriptor back, so an equality check
-  against `Modify` never matches and the folder is "fixed" on every sweep,
-  forever.
-- **An identity may appear in exactly one ACE set.** .NET merges ACEs that share
-  an identity, type and flag set, so an account listed as both a service account
-  and a browse principal produces a merged ACE that can never match the desired
-  set - and gets rewritten on every sweep, forever.
+- **`Set-Acl` is the wrong API here.** It writes the whole security descriptor,
+  including the audit section, which needs `SeSecurityPrivilege`. On a folder
+  that is already protected, a non-elevated `Set-Acl` fails where
+  `SetAccessControl` works.
+- **.NET does not read back what you wrote.** `Modify` comes back as
+  `Modify, Synchronize`. A plain comparison never matches, and the folder is
+  "fixed" on every sweep.
+- **Decide first, write last.** Locking the root takes its old entries off every
+  subfolder at once. Looking at the subfolders after that shows folders that
+  seem to have been closed all along.
 
 ## Testing
 
-58 Pester tests against real directories with real ACLs. There are deliberately
-no mocks around `Get-Acl` / `SetAccessControl`: mocking them would prove the code
-calls the API, while every bug worth catching lives in what Windows does with
-the descriptor afterwards. A `Benchmark`-tagged test builds 3,000 folders and
-sweeps them twice.
+242 Pester tests. The permission tests use real folders and real ACLs, because
+the interesting bugs are in what Windows does with them. The Task Scheduler is
+mocked; a separate CI job installs and removes the real task on a throwaway
+runner.
 
 ```powershell
 .\tools\Invoke-Tests.ps1                  # the suite, as CI runs it
-.\tools\Invoke-Tests.ps1 -BenchmarkOnly   # the 3,000-folder scale test
+.\tools\Invoke-Tests.ps1 -BenchmarkOnly   # times a sweep over 1,000 folders
 Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1
 ```
 
-Every push runs three gates, and all three have to be green:
-
-| Gate | What it proves |
+| CI job | What it checks |
 | --- | --- |
-| **PSScriptAnalyzer** | Clean at Error and Warning, including `PSUseCompatibleSyntax` against 5.1 - no syntax that a file server cannot run |
-| **Pester × 2 editions** | The suite passes on Windows PowerShell 5.1 *and* PowerShell 7, so the edition probe around `SetAccessControl` cannot silently rot |
-| **Sanitisation** | Nothing in the tree looks like production data - see below |
+| **PSScriptAnalyzer** | No errors or warnings, and no syntax that Windows PowerShell 5.1 cannot run |
+| **Pester, twice** | The suite on Windows PowerShell 5.1 and on PowerShell 7 |
+| **Install and uninstall** | The real scheduled task, and the import of the task XML |
+| **No secrets in tree** | Nothing in the repository looks like real data |
 
 ## Why there are no screenshots
 
-There are pictures in this repository, and none of them are screenshots. That is
-deliberate.
-
-The original console captures, log excerpts and permission dialogs from this
-remediation contain real account names, a real host name, a real domain and a
-real share path. Publishing them would leak exactly the information the tool
-exists to protect. So `.gitignore` excludes `*.png`, `*.jpg` and `*.log`, and
-[`tools/check-sanitised.sh`](tools/check-sanitised.sh) **fails the build** if any
-image, log or key file is ever tracked - along with domain SIDs, credential
-literals and third-party email addresses.
-
-Everything visual here is therefore a reconstruction drawn as SVG, and every
-name in it is a placeholder. The checker greps for *classes* of secret rather
-than for the specific values it protects: a checker that hard-codes the real
-domain name has itself leaked the real domain name.
+A console capture or a log of this tool shows account names, host names and
+share paths. So the pictures here are drawings, and every name and number in
+them is a placeholder. [`tools/check-sanitised.sh`](tools/check-sanitised.sh)
+fails the build when a screenshot, log or key file is tracked, or when a file
+contains a domain SID, a password or somebody's email address.
 
 ## Documentation
 
 | Document | What it covers |
 | --- | --- |
-| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, desired state, the three enforcement paths, failure handling |
-| [RUNBOOK.md](docs/RUNBOOK.md) | Snapshot, audit, pilot, enforce, verify, roll back |
-| [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Every failure mode seen in production, with the fix |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, desired state, how a folder is judged, failure handling |
+| [RUNBOOK.md](docs/RUNBOOK.md) | Snapshot, audit, pilot, enforce, leavers, quarantined folders, rollback |
+| [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptoms, messages and what to do |
 | [THREAT-MODEL.md](docs/THREAT-MODEL.md) | What is protected, what is not, and which design decisions are deliberate |
 | [Design record](docs/design/2026-09-01-scan-folder-acl-guardian-design.md) | Options considered, and why a script rather than a Windows service |
-| [CHANGELOG.md](CHANGELOG.md) | Releases, and what was fixed relative to the original in-house script |
+| [CHANGELOG.md](CHANGELOG.md) | What changed |
 | [SECURITY.md](SECURITY.md) | Reporting a vulnerability |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Ground rules, local development, commit style |
 

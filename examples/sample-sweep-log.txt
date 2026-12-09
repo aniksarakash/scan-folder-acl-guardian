@@ -1,8 +1,7 @@
 # ---------------------------------------------------------------------------
-# Sample guardian log. Every name here is fabricated; this file is a
-# reconstruction for documentation, not a production log. It is committed with
-# a .txt extension on purpose - CI rejects any tracked *.log file, because a
-# real guardian log contains real account names by design.
+# Sample guardian log. Every name, number and time in it is invented. It has a
+# .txt extension on purpose: CI rejects any tracked *.log file, because a real
+# guardian log contains real account names by design.
 #
 # Read it as a story: a first enforcing run, then hours of silence, then a
 # folder created by the scan platform, then somebody re-adding Domain Users by
@@ -14,51 +13,53 @@
 # event. That is what makes it readable six months later.
 # ---------------------------------------------------------------------------
 
-[2026-08-04 09:12:03] === Scan Folder ACL Guardian starting: mode=resident root='D:\Scans' domain='CONTOSO' ===
-[2026-08-04 09:12:03] Root ACL reset on 'D:\Scans'.
-[2026-08-04 09:12:04] Locked 'D:\Scans\a.smith' to CONTOSO\a.smith (Modify) + administrators.
-[2026-08-04 09:12:04] Locked 'D:\Scans\j.doe' to CONTOSO\j.doe (Modify) + administrators.
-[2026-08-04 09:12:04] Locked 'D:\Scans\r.patel' to CONTOSO\r.patel (Modify) + administrators.
-[2026-08-04 09:12:05] Locked 'D:\Scans\m.khan' to CONTOSO\m.khan (Modify) + administrators.
+[2026-01-05 09:12:03] === Scan Folder ACL Guardian starting: mode=resident root='D:\Scans' domain='CONTOSO' ===
+[2026-01-05 09:12:03] Watcher active on 'D:\Scans'. Real-time enforcement on; fallback sweep every 600s (silent unless something changes).
+[2026-01-05 09:12:04] Locked 'D:\Scans\a.smith' to CONTOSO\a.smith (Modify) + administrators.
+[2026-01-05 09:12:04] Locked 'D:\Scans\j.doe' to CONTOSO\j.doe (Modify) + administrators.
+[2026-01-05 09:12:04] Locked 'D:\Scans\r.patel' to CONTOSO\r.patel (Modify) + administrators.
+[2026-01-05 09:12:05] Locked 'D:\Scans\m.lee' to CONTOSO\m.lee (Modify) + administrators.
 
-# ... 3,008 more of the same. 'qc-shared-inbox' is not an account and its own
-# ACL is already narrow, so it is left alone and says nothing at all. The one
-# below is not an account either, but its own ACL granted a broad group, which
-# is a live exposure - so it is narrowed and a human is asked to look at it.
+# ... 993 more of the same. 'archive' is not an account and only
+# administrators can open it, so it is left alone and says nothing at all. The
+# one below is not an account either, but its own ACL granted a broad group,
+# which is a live exposure - so it is narrowed and a human is asked to look at
+# it. The root comes last: every folder is decided on before anything changes.
 
-[2026-08-04 09:12:12] WARN: 'D:\Scans\old-transfers' does not resolve to an account AND was exposed to a broad group. Locked to administrators only. Review manually.
-[2026-08-04 09:12:14] startup sweep: 3014 folder(s) in 11.42s - 3012 fixed, 0 already correct, 1 skipped (not an account), 1 warned, 0 error(s).
-[2026-08-04 09:12:14] Watcher active on 'D:\Scans'. Real-time enforcement on; fallback sweep every 600s (silent unless something changes).
+[2026-01-05 09:12:12] WARN: 'D:\Scans\old-transfers' is not a user account AND was exposed to a broad group. Locked to administrators only. Review manually; list a shared folder with -SharedFolder 'old-transfers=GROUP'.
+[2026-01-05 09:12:14] Root ACL reset on 'D:\Scans'.
+[2026-01-05 09:12:14] startup sweep: 1000 folder(s) in 10s - 998 fixed, 0 already correct, 1 skipped (not an account), 1 warned, 0 error(s).
 
-# Five hours pass. Thirty fallback sweeps run, each one re-checking all 3,014
-# folders and finding all of them correct. Not one of them writes a line.
+# Five hours pass. A fallback sweep runs every ten minutes, checks every folder
+# again and finds nothing to correct. Not one of them writes a line.
 #
-# Then a new employee scans for the first time. The scan platform creates the
+# Then somebody scans for the first time. The scan platform creates the
 # folder; the watcher sees it, waits 3 seconds for the platform to finish
-# writing, and locks it.
+# writing, and gives its owner access. Until then only administrators had any.
 
-[2026-08-04 14:31:52] Locked 'D:\Scans\s.rahman' to CONTOSO\s.rahman (Modify) + administrators.
+[2026-01-05 14:31:52] Locked 'D:\Scans\s.brown' to CONTOSO\s.brown (Modify) + administrators.
 
-# A folder that is not an account. Nothing is guessed: it can only have
-# inherited the root ACL, which is already restrictive.
+# A folder that is not an account. Nothing is guessed: it inherits the root
+# ACL, which is already restrictive.
 
-[2026-08-04 16:07:20] New folder 'D:\Scans\Scan_Temp_0041' does not resolve to an account. Left as is; it can only inherit the restrictive root ACL.
+[2026-01-05 16:07:20] New folder 'D:\Scans\Scan_Temp_0041' is not a user account. Left as is; only administrators have access.
 
 # Next morning: someone adds CONTOSO\Domain Users back onto a.smith's folder by
 # hand, to "fix" a support ticket. The change does not update the folder's
 # LastWriteTime, so nothing could have detected it incrementally. The next
 # fallback sweep compares the DACL, finds it wrong, and puts it back.
 
-[2026-08-05 08:54:11] Locked 'D:\Scans\a.smith' to CONTOSO\a.smith (Modify) + administrators.
-[2026-08-05 08:54:22] fallback sweep: 3016 folder(s) in 11.08s - 1 fixed, 3013 already correct, 2 skipped (not an account), 0 warned, 0 error(s).
+[2026-01-06 08:54:11] Locked 'D:\Scans\a.smith' to CONTOSO\a.smith (Modify) + administrators.
+[2026-01-06 08:54:22] fallback sweep: 1001 folder(s) in 10s - 1 fixed, 997 already correct, 3 skipped (not an account), 0 warned, 0 error(s).
 
 # A burst of folder creations overflows the watcher's kernel event buffer. The
 # events are gone and cannot be recovered, so the Error subscription does the
-# only safe thing: sweep everything immediately rather than assume.
+# only safe thing: start a new watcher and sweep everything rather than assume.
 
-[2026-08-05 11:02:41] WARN: FileSystemWatcher reported an error (likely internal buffer overflow). Events may have been dropped; running an immediate sweep.
-[2026-08-05 11:02:53] Locked 'D:\Scans\t.ahmed' to CONTOSO\t.ahmed (Modify) + administrators.
-[2026-08-05 11:02:53] Locked 'D:\Scans\n.hossain' to CONTOSO\n.hossain (Modify) + administrators.
-[2026-08-05 11:02:53] buffer-overflow recovery sweep: 3018 folder(s) in 11.31s - 2 fixed, 3014 already correct, 2 skipped (not an account), 0 warned, 0 error(s).
+[2026-01-06 11:02:41] WARN: FileSystemWatcher reported an error (likely internal buffer overflow). Events may have been dropped; starting a new watcher and running an immediate sweep.
+[2026-01-06 11:02:41] Watcher active on 'D:\Scans'. Real-time enforcement on; fallback sweep every 600s (silent unless something changes).
+[2026-01-06 11:02:53] Locked 'D:\Scans\t.green' to CONTOSO\t.green (Modify) + administrators.
+[2026-01-06 11:02:53] Locked 'D:\Scans\n.white' to CONTOSO\n.white (Modify) + administrators.
+[2026-01-06 11:02:53] watcher recovery sweep: 1003 folder(s) in 10s - 2 fixed, 998 already correct, 3 skipped (not an account), 0 warned, 0 error(s).
 
 # And back to silence.

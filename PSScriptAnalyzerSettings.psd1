@@ -11,8 +11,8 @@
         # The script's own param() block is consumed inside Invoke-Main, which
         # copies each value into script scope for the enforcement functions to
         # read. PSScriptAnalyzer's usage analysis does not follow that hop and
-        # reports all fourteen parameters as unused. Every one is used; see
-        # Invoke-Main. Excluded here rather than sprinkling fourteen
+        # reports the parameters as unused. Every one is used; see
+        # Invoke-Main. Excluded here rather than sprinkling
         # suppression attributes through the parameter block.
         'PSReviewUnusedParameter'
     )

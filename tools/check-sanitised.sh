@@ -2,17 +2,14 @@
 # ---------------------------------------------------------------------------
 # check-sanitised.sh
 #
-# This repository documents a real security remediation carried out on a real
-# corporate network. Everything published here is a sanitised reconstruction:
-# the domain, the server name, the service account, the share path and every
-# user name are placeholders. This script is the automated guard that keeps it
-# that way.
+# The guardian's logs hold account names, host names and share paths, and it is
+# easy to paste some into an example or a test. Everything published here uses
+# placeholders, and this script keeps it that way.
 #
-# It deliberately greps for CLASSES of secret rather than for the specific real
-# values it is protecting. A checker that hard-codes "never commit ACMECORP"
-# has itself committed ACMECORP. Patterns leak nothing.
+# It looks for CLASSES of secret, not for specific names. A checker that
+# hard-codes "never commit ACMECORP" has itself committed ACMECORP.
 #
-# Exit 0 = clean, 1 = something that looks like production data is tracked.
+# Exit 0 = clean, 1 = something that looks like real data is tracked.
 # ---------------------------------------------------------------------------
 set -uo pipefail
 
@@ -29,6 +26,23 @@ if [ "${#scan[@]}" -eq 0 ]; then
     echo "No tracked files to scan; nothing to check."
     exit 0
 fi
+
+# grep -I skips UTF-16 as binary, so those files are scanned as decoded copies.
+decoded=$(mktemp -d) || exit 1
+trap 'rm -rf "$decoded"' EXIT
+for i in "${!scan[@]}"; do
+    file="${scan[$i]}"
+    case "$(head -c 2 "$file" | od -An -tx1 | tr -d ' \n')" in
+        fffe|feff)
+            mkdir -p "$decoded/$(dirname "$file")"
+            if ! iconv -f UTF-16 -t UTF-8 "$file" > "$decoded/$file"; then
+                echo "Cannot decode $file."
+                exit 1
+            fi
+            scan[$i]="$decoded/$file"
+            ;;
+    esac
+done
 
 check() {
     local label="$1" pattern="$2"
